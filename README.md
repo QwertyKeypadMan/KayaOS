@@ -1,128 +1,110 @@
 # KayaOS
 
-KayaOS, C ile yazilmis kucuk ama duzenli bir egitim isletim sistemi
-cekirdegidir. GRUB uzerinden acilir, VGA terminale yazar, PS/2 klavyeden
-girdi alir, kendi shell'ini calistirir ve RAM uzerinde yazilabilir bir
-filesystem sunar.
+**KayaOS**, C ile geliştirilen, kendi kernel'i, grafik arayüzü, uygulama altyapısı ve ağ özellikleri bulunan bağımsız bir hobi işletim sistemi projesidir.
 
-## Ozellikler
+Projenin amacı ticari bir Windows/Linux alternatifi olmak değil; işletim sistemi geliştirmeyi, düşük seviyeli programlamayı ve bilgisayar sistemlerinin nasıl çalıştığını deneyerek öğrenmek ve özgün bir sistem ortaya çıkarmaktır.
 
-- 32-bit x86 freestanding C kernel
-- Multiboot uyumlu GRUB acilisi ve 1024x768x32 framebuffer istegi
-- Framebuffer ustunde calisan grafik terminal
-- Polling tabanli PS/2 klavye surucusu
-- Polling tabanli PS/2 mouse surucusu
-- Shell'den acilan bitmap tabanli GUI: `gui`
-- Uncompressed 24/32-bit BMP asset yukleme
-- Shell komutlari: `help`, `clear`, `ls`, `cd`, `pwd`, `cat`, `touch`,
-  `mkdir`, `write`, `append`, `echo`, `run`, `gui`, `rm`, `tree`, `mem`,
-  `version`, `halt`, `reboot`
-- RAMFS: dizinler, dosyalar, yol cozme, yazma, ekleme ve silme
-- `.op` program dosyalari: `run test.op` ile satir satir shell komutu calistirma
-- Moduler kaynak agaci ve ISO uretebilen build sistemi
+## Mevcut durum
 
-## Derleme
+KayaOS artık yalnızca bir kernel veya terminal projesi değildir. Sistem; grafik masaüstü, pencere sistemi, mouse/klavye desteği, native uygulamalar, dosya sistemi, network altyapısı ve web tarayıcısı gibi kullanıcıya dönük bileşenler içerir.
 
-Gerekli araclar:
+### Öne çıkan özellikler
 
-- `gcc` ve `gcc-multilib`
-- `make`
-- `grub-file` ve `grub-mkrescue`
-- `xorriso`
-- `qemu-system-i386`
+- C ile geliştirilen freestanding KayaOS kernel'i
+- x86 tabanlı sistem
+- GRUB/Multiboot tabanlı boot
+- 1024×768 framebuffer grafik ortamı
+- Kendi grafik masaüstü ve pencere sistemi
+- Mouse ve klavye desteği
+- Grafik terminal
+- Native KayaOS uygulamaları
+- Settings, Terminal ve diğer GUI uygulamaları
+- RAMFS ve dosya sistemi altyapısı
+- ELF tabanlı uygulama çalıştırma altyapısı
+- Kendi syscall ve kullanıcı alanı altyapısı
+- libc/newlib tabanlı kullanıcı alanı desteği
+- FreeType ile TTF font rendering
+- Regular, Bold ve Italic font stilleri
+- TCP/IP network altyapısı
+- DNS ve internet bağlantısı
+- Kendi web tarayıcısı
+- HTML/web rendering geliştirmeleri
+- PNG/BMP ve çeşitli grafik asset'leri
+- QEMU üzerinde çalışma
+- Modüler kaynak ağacı ve build/ISO sistemi
 
-Linux ya da Docker icinde:
+## Grafik arayüzü
+
+KayaOS'un GUI'si framebuffer üzerinde çalışan özel bir grafik sistemidir.
+
+Masaüstü, dock, pencereler, menüler, mouse cursor, bildirimler ve uygulama arayüzleri KayaOS için geliştirilen kendi grafik katmanı üzerinden oluşturulur.
+
+GUI performansı için framebuffer çizim ve sunum katmanında optimizasyonlar yapılmaktadır.
+
+## Uygulamalar
+
+KayaOS'ta uygulamalar yalnızca kernel içine gömülü kod olarak çalışmak yerine ayrı kullanıcı alanı uygulamalarına doğru geliştirilmektedir.
+
+Uzun vadeli hedef:
+
+```text
+KayaOS Kernel
+      ↓
+Syscall API
+      ↓
+libc
+      ↓
+ELF Application
+```
+
+şeklinde bağımsız uygulamaların çalışabildiği bir kullanıcı alanı oluşturmaktır.
+
+## Web tarayıcısı
+
+KayaOS'un çalışan bir web tarayıcısı bulunmaktadır.
+
+Network tarafı çalışmasına rağmen modern web sitelerinin tamamı henüz desteklenmemektedir. Özellikle modern HTML/CSS/JavaScript ve web platform özelliklerinin desteklenmesi geliştirme aşamasındadır.
+
+Bu nedenle tarayıcı şu anda deneysel olarak değerlendirilmelidir.
+
+## Geliştirme ortamı
+
+KayaOS öncelikle QEMU üzerinde geliştirilmektedir.
+
+Temel build süreci kullanılan toolchain'e göre değişebilir. Güncel build talimatları için proje kaynaklarındaki Makefile ve build dosyalarına bakın.
+
+Örnek:
 
 ```sh
+make
 make iso
 make run
 ```
 
-Docker ile:
+## Proje durumu
 
-```sh
-docker build -t kayaos-build .
-docker run --rm -it -v "$PWD:/workspace" kayaos-build make iso
-docker run --rm -it -v "$PWD:/workspace" kayaos-build make run
-```
+KayaOS aktif olarak geliştirilen bir **hobby operating system** projesidir.
 
-Uretilen ISO:
+Bazı bileşenler deneysel olabilir, bazı donanımlar desteklenmeyebilir ve API'ler gelecekte değişebilir.
 
-```text
-build/kayaos.iso
-```
+Bu proje şu anda günlük kullanım için tasarlanmış bir işletim sistemi değildir.
 
-## Shell ornekleri
+## Neden KayaOS?
 
-```text
-help
-ls /
-cat /README.txt
-mkdir /tmp/demo
-write /tmp/demo/note.txt merhaba kayaos
-append /tmp/demo/note.txt  - ikinci satir
-cat /tmp/demo/note.txt
-tree /
-cat /test.op
-run test.op
-gui
-cat /tmp/gui-note.txt
-```
+KayaOS'un arkasında büyük bir şirket veya ticari ürün hedefi bulunmuyor.
 
-## .op programlari
+Proje, işletim sistemi geliştirmeye duyulan merakla başlayan ve zaman içinde kernel, grafik sistemi, uygulamalar ve network gibi birçok katmana yayılan kişisel bir mühendislik ve öğrenme projesidir.
 
-`.op` dosyalari basit KayaOS program dosyalaridir. Her satir bir shell komutu
-olarak calisir. Bos satirlar ve `#` ile baslayan yorum satirlari atlanir.
+## Lisans
 
-Sistem acilista `/test.op` dosyasini hazir getirir:
+KayaOS'un kendi kaynak kodu **MIT License** altında yayınlanmaktadır.
 
-```text
-run test.op
-cat /tmp/test-output.txt
-```
+Projede kullanılan üçüncü taraf kütüphaneler ve bileşenler kendi lisanslarına tabidir. Ayrıntılar ilgili kaynak dizinlerindeki lisans dosyalarında belirtilmiştir.
 
-## GUI
+## Katkı
 
-`gui` komutu KayaOS'un bitmap tabanli GUI katmanini acar. GRUB framebuffer
-verdiyse masaustu, dock, pencere, mouse cursor ve tiklanabilir demo butonu
-piksel olarak cizilir. GUI icinde `q` veya `Esc` ile shell'e geri donulur.
+KayaOS öncelikle bağımsız bir hobby OS projesidir. Issue, öneri ve teknik geri bildirimler memnuniyetle karşılanır.
 
-Demo butonuna tiklaninca `/tmp/gui-note.txt` olusturulur:
+---
 
-```text
-gui
-cat /tmp/gui-note.txt
-```
-
-Bir sonraki dogal adim VESA/framebuffer grafik moda gecip bitmap cursor, ikon ve
-piksel tabanli pencere cizimi eklemektir.
-
-## BMP asset isimleri
-
-BMP'leri `assets/` klasorune koy, sonra:
-
-```sh
-make assets
-make iso
-```
-
-Kullanilan isimler:
-
-- `wallpaper.bmp` - 1024x768 masaustu arka plani
-- `cursor_arrow.bmp` - 32x32 mouse cursor
-- `logo.bmp` - 96x96 sistem logosu
-- `icon_terminal.bmp` - 48x48 terminal ikonu
-- `icon_files.bmp` - 48x48 dosya ikonu
-- `icon_settings.bmp` - 48x48 ayar ikonu
-- `button_primary.bmp` - 220x54 ana buton kaplamasi
-- `window_close.bmp` - 24x24 pencere kapatma butonu
-- `dock_tile.bmp` - 72x72 dock kutusu
-
-Cursor ve ikonlarda `#FF00FF` magenta pikseller transparan sayilir. Eksik BMP
-olursa GUI kendi procedural fallback cizimlerini kullanir.
-
-## Not
-
-Filesystem RAM uzerindedir; makine yeniden baslayinca degisiklikler kaybolur.
-Kalici disk destegi icin bir sonraki asama blok aygiti surucusu ve FAT benzeri
-bir disk filesystem katmani eklemektir.
+**KayaOS — Built from curiosity, one layer at a time.**

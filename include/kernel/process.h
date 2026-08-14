@@ -1,0 +1,72 @@
+#ifndef KERNEL_PROCESS_H
+#define KERNEL_PROCESS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define MAX_PROCESSES        64
+#define MAX_PROCESS_NAME_LEN 32
+
+// Süreç Durumları
+typedef enum {
+    PROC_STATE_UNUSED = 0,
+    PROC_STATE_RUNNING,    // Şu an CPU'da çalışan
+    PROC_STATE_READY,      // Çalışmaya hazır (Kuyrukta)
+    PROC_STATE_SLEEPING,   // Timer/Sleep bekleyen
+    PROC_STATE_WAITING,    // I/O, IPC veya Event bekleyen
+    PROC_STATE_SUSPENDED,  // Kullanıcı tarafından dondurulmuş/askıda
+    PROC_STATE_ZOMBIE      // Sonlanmış ama temizlenmemiş
+} process_state_t;
+
+// Çekirdek İçi Tam PCB (Process Control Block)
+typedef struct process {
+    uint32_t pid;                       // Süreç ID
+    uint32_t ppid;                      // Ebeveyn Süreç ID
+    char name[MAX_PROCESS_NAME_LEN];    // Süreç Adı (ör: "terminal.opa")
+    process_state_t state;              // Mevcut Durum
+    uint32_t priority;                  // Öncelik (0: En Yüksek, 31: En Düşük)
+    
+    // CPU Accounting (Metrikler)
+    uint64_t start_tick;                // Başlatıldığı donanım tick'i
+    uint64_t total_ticks_used;          // Başlangıçtan beri harcadığı toplam tick
+    
+    // Bellek İstatistikleri
+    uint32_t page_directory;            // CR3 (Virtual Memory)
+    size_t allocated_ram_bytes;         // kmalloc / user alloc ile aldığı RAM
+    
+    // Thread & GUI Entegrasyonu
+    uint32_t thread_count;              // İçerdiği thread sayısı
+    int associated_win_id;              // KayaOS Window Manager ID (-1 ise GUI'siz)
+    
+    // Stack & Context
+    uint32_t esp;                       // Kernel Stack Pointer
+    uint8_t* stack_base;                // Stack Allocation Base (kfree için)
+    
+    struct process* next;               // Linked list bağlantısı
+} process_t;
+
+// Kullanıcı Alanına (Userland / OPA) Aktarılan Güvenli Snapshot Yapısı
+typedef struct {
+    uint32_t pid;
+    uint32_t ppid;
+    char name[MAX_PROCESS_NAME_LEN];
+    process_state_t state;
+    uint32_t priority;
+    
+    uint64_t total_ticks_used;          // CPU % hesabı için ham tick verisi
+    size_t ram_usage_bytes;             // Harcanan RAM (Bytes)
+    
+    uint32_t thread_count;
+    int win_id;
+    uint64_t uptime_ticks;              // Ne kadar süredir açık
+} process_info_t;
+
+// Sistem Genel İstatistik Yapısı
+typedef struct {
+    uint64_t total_system_ticks;        // Sistem açıldığından beri geçen toplam tick
+    size_t total_ram_bytes;             // Toplam Fiziksel RAM
+    size_t used_ram_bytes;              // Kullanılan Toplam RAM
+    uint32_t total_processes;           // Aktif süreç sayısı
+} system_stats_t;
+
+#endif

@@ -27,7 +27,12 @@ int _close(int file);
 int _lseek(int file, int ptr, int dir);
 
 // --- Terminal Yazdırma Fonksiyonları ---
-extern void graphics_draw_text(const char* text, int x, int y, unsigned int color);
+/* KRITIK DUZELTME: gercek graphics_draw_text() imzasi (graphics.c)
+ * (x, y, text, fg, bg, scale) seklinde -- burada yanlis sirada
+ * bildirilmisti (text, x, y, color). Bu duzeltilmeden CON_ACT_DRAW_TEXT
+ * ve _write() syscall'lari argumanlari yanlis registerlerden okuyup
+ * cop veri/cokme uretiyordu. */
+extern void graphics_draw_text(int x, int y, const char* text, unsigned int foreground, unsigned int background, int scale);
 extern uint32_t paging_identity_map_limit(void);
 
 // --- Terminal Ayarları ---
@@ -209,7 +214,7 @@ int sys_invoke(handle_t handle, uint32_t action, void *arg) {
             }
             if (action == CON_ACT_DRAW_TEXT) {
                 sys_msg_draw_text_t *msg = (sys_msg_draw_text_t*)arg;
-                graphics_draw_text(msg->text, msg->x, msg->y, msg->color);
+                graphics_draw_text(msg->x, msg->y, msg->text, msg->color, 0x000000u, 1);
                 return 0;
             }
             if (action == CON_ACT_CLEAR) {
@@ -405,7 +410,7 @@ int _write(int file, char *ptr, int len) {
             }
 
             char temp_str[2] = { ptr[i], '\0' };
-            graphics_draw_text(temp_str, cursor_x, cursor_y, TEXT_COLOR);
+            graphics_draw_text(cursor_x, cursor_y, temp_str, TEXT_COLOR, 0x000000u, 1);
             cursor_x += FONT_WIDTH;
 
             if (cursor_x >= SCREEN_WIDTH - 10) {

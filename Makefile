@@ -56,6 +56,29 @@ LIBC_DIR := lib
 LIBC_LIBS := -L$(LIBC_DIR) -lc -lm
 
 # ==============================================================================
+#  LIBJPEG-TURBO YAPILANDIRMASI (SIMD kapali, CMake ile onceden derlenmis .a)
+# ==============================================================================
+LIBJPEG_BASE_DIR   := third_party/libjpeg-turbo
+LIBJPEG_BUILD_DIR  := $(LIBJPEG_BASE_DIR)/build-kayaos
+LIBJPEG_CFLAGS     := -I$(LIBJPEG_BASE_DIR) -I$(LIBJPEG_BUILD_DIR)
+LIBJPEG_LIBS       := -L$(LIBC_DIR) -ljpeg
+
+CFLAGS += $(LIBJPEG_CFLAGS)
+
+# ==============================================================================
+#  mbedTLS YAPILANDIRMASI (TLS 1.2 + 1.3, tam X.509 zincir dogrulamasi)
+# ==============================================================================
+MBEDTLS_BASE_DIR  := third_party/mbedtls
+MBEDTLS_BUILD_DIR := $(MBEDTLS_BASE_DIR)/build-kayaos
+MBEDTLS_CFLAGS    := -I$(MBEDTLS_BASE_DIR)/include
+MBEDTLS_LIBS      := -L$(MBEDTLS_BUILD_DIR)/library \
+                      -L$(MBEDTLS_BUILD_DIR)/3rdparty/everest \
+                      -L$(MBEDTLS_BUILD_DIR)/3rdparty/p256-m \
+                      -lmbedtls -lmbedx509 -lmbedcrypto -leverest -lp256m
+
+CFLAGS += $(MBEDTLS_CFLAGS)
+
+# ==============================================================================
 #  LUA KLASÖR YAPILANDIRMASI
 # ==============================================================================
 LUA_BASE_DIR := include/lua
@@ -144,7 +167,38 @@ BOOT_OBJECTS := $(BOOT_SOURCES:%.s=$(BUILD_DIR)/%.o)
 ASM_OBJECTS  := $(KERNEL_ASM_SOURCES:%.asm=$(BUILD_DIR)/%.o)
 C_OBJECTS    := $(C_SOURCES:%.c=$(BUILD_DIR)/%.o)
 
+# ==============================================================================
+#  HARFBUZZ YAPILANDIRMASI (metin sekillendirme -- Arabic/Hebrew/Indic/vb.)
+# ==============================================================================
+CXX ?= g++
+HARFBUZZ_BASE_DIR := third_party/harfbuzz
+HARFBUZZ_SRC      := $(HARFBUZZ_BASE_DIR)/src/harfbuzz.cc
+HARFBUZZ_OBJECT    := $(BUILD_DIR)/$(HARFBUZZ_BASE_DIR)/src/harfbuzz.o
+
+# TAHMIN -- FreeType portunun gercek include yolu farkliysa burayi duzelt:
+FREETYPE_INCLUDE   ?= include/freetype/vendor/include
+
+HARFBUZZ_CXXFLAGS := -m32 -march=i686 -mtune=generic -std=c++17 -O2 \
+    -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -fno-unwind-tables \
+    -msse -msse2 -mno-red-zone -mstackrealign \
+    -DHB_NO_MT -DHB_NO_GETENV -DHB_NO_OPEN -DHB_NO_ERRNO -DHAVE_FREETYPE \
+    -nostdinc \
+    -isystem /usr/include/c++/13 \
+    -isystem /usr/include/x86_64-linux-gnu/c++/13/32 \
+    -isystem third_party/kayaos-cxx-shims \
+    -isystem include \
+    -isystem /usr/lib/gcc/x86_64-linux-gnu/13/include \
+    -I$(HARFBUZZ_BASE_DIR)/src -I$(FREETYPE_INCLUDE)
+
+CFLAGS += -I$(HARFBUZZ_BASE_DIR)/src
+
+$(HARFBUZZ_OBJECT): $(HARFBUZZ_SRC)
+	@mkdir -p $(dir $@)
+	$(CXX) $(HARFBUZZ_CXXFLAGS) -c $< -o $@
+
 OBJECTS := $(BOOT_OBJECTS) $(ASM_OBJECTS) $(C_OBJECTS)
+OBJECTS += $(HARFBUZZ_OBJECT)
 
 .PHONY: all iso run assets clean
 
@@ -152,11 +206,25 @@ all: $(KERNEL)
 
 iso: $(ISO)
 
+# QEMU Ses Sürücüsü Yapılandırması:
+# - WSLg (/mnt/wslg/PulseServer) mevcutsa doğrudan Windows ses köprüsüne bağlanır.
+# - Aksi takdirde hata almamak için güvenli fallback (none/alsa) kullanılır.
+ifeq ($(wildcard /mnt/wslg/PulseServer),)
+    QEMU_AUDIO ?= -audiodev id=snd0,driver=none -device AC97,audiodev=snd0
+else
+    QEMU_AUDIO ?= -audiodev id=snd0,driver=pa,server=/mnt/wslg/PulseServer -device AC97,audiodev=snd0
+endif
+
+# QEMU Grafik Sürücüsü: -vga std (varsayılan), -device virtio-vga, veya -vga vmware
+QEMU_VGA ?= -vga std
+
 run: $(ISO)
-	# QEMU simülasyonunu başlat -device virtio-gpu-pci
-	sudo qemu-system-i386 -m 2048 -smp cores=4 -cdrom build/kayaos.iso -serial stdio \
+	# QEMU simülasyonunu başlat
+	qemu-system-i386 -m 2048 -smp cores=4 -cdrom build/kayaos.iso -serial stdio \
+  $(QEMU_VGA) \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
-  -trace enable="virt*" -D /tmp/qemu_trace3.log 
+  $(QEMU_AUDIO) \
+  -trace enable="virt*" 
   
 
  
@@ -165,7 +233,7 @@ assets:
 	python3 tools/embed_assets.py assets $(GENERATED_DIR)
 
 $(KERNEL): $(OBJECTS) linker.ld
-	$(CC) $(LDFLAGS) $(OBJECTS) $(LIBC_LIBS) -o $@ -lgcc
+	$(CC) $(LDFLAGS) $(OBJECTS) -Wl,--start-group $(LIBC_LIBS) $(LIBJPEG_LIBS) $(MBEDTLS_LIBS) -Wl,--end-group -o $@ -lgcc
 	grub-file --is-x86-multiboot $@
 
 $(ISO): $(KERNEL) boot/grub/grub.cfg

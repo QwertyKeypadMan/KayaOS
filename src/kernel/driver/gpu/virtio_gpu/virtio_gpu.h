@@ -8,7 +8,6 @@
 /* VirtIO PCI & MMIO Tanımları */
 #define VIRTIO_VENDOR_ID          0x1AF4
 #define VIRTIO_GPU_DEVICE_ID      0x1050
-#define VIRTIO_GPU_LEGACY_DEV_ID  0x1000
 
 /* VirtIO Status Register Bayrakları */
 #define VIRTIO_STATUS_ACKNOWLEDGE 1
@@ -21,7 +20,7 @@
 #define VIRTIO_GPU_QUEUE_CONTROL  0
 #define VIRTIO_GPU_QUEUE_CURSOR   1
 #define VIRTIO_GPU_MAX_QUEUES     2
-#define VIRTIO_GPU_QUEUE_SIZE     16
+#define VIRTIO_GPU_QUEUE_SIZE     64
 
 /* VirtIO GPU Komut Tipleri (Control Queue) */
 typedef enum {
@@ -193,5 +192,9 @@ bool virtio_gpu_display_set_scanout(virtio_gpu_device_t *dev, uint32_t scanout_i
 
 void virtio_gpu_irq_handler(void *arg);
 virtio_gpu_device_t* virtio_gpu_get_device(void);
+
+bool virtio_gpu_driver_register(void);
+bool virtio_gpu_is_present(void);
+void virtio_gpu_present(int32_t x, int32_t y, int32_t w, int32_t h);
 
 #endif

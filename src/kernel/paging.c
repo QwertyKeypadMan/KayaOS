@@ -269,12 +269,12 @@ bool init_paging(multiboot_info_t *mboot_ptr) {
     pg_log_hex(IDENTITY_MAP_LIMIT);
     pg_log("\n");
 
-    /* 2) Framebuffer'i haritala (PCD sart -- VRAM cache'lenmemeli) */
+    /* 2) Framebuffer'i haritala (PWT -- Write-Through ile VirtualBox/VMware MMIO hızı katlanır) */
     bool fb_mapped = false;
     if (mboot_ptr != NULL && (mboot_ptr->flags & (1u << 12))) {
         uint32_t fb_addr = (uint32_t)mboot_ptr->framebuffer_addr_low;
         uint32_t fb_size = mboot_ptr->framebuffer_pitch * mboot_ptr->framebuffer_height;
-        map_range_in(kernel_page_directory, fb_addr, fb_size, PAGE_PRESENT | PAGE_RW | PAGE_PCD);
+        map_range_in(kernel_page_directory, fb_addr, fb_size, PAGE_PRESENT | PAGE_RW | PAGE_PWT);
         pg_log("[PAGING] Framebuffer (multiboot) haritalandi: ");
         pg_log_hex(fb_addr);
         pg_log("\n");
@@ -284,7 +284,7 @@ bool init_paging(multiboot_info_t *mboot_ptr) {
         /* graphics.c framebuffer'i hep 0xFD000000'a hardcode ediyor --
          * multiboot bayragi yoksa yine de garanti altina al. */
         map_range_in(kernel_page_directory, 0xFD000000u, 1024u * 768u * 4u,
-                     PAGE_PRESENT | PAGE_RW | PAGE_PCD);
+                     PAGE_PRESENT | PAGE_RW | PAGE_PWT);
         pg_log("[PAGING] Framebuffer (fallback 0xFD000000) haritalandi\n");
     }
 	 map_range_in(kernel_page_directory, 0xFEE00000u, PAGE_SIZE,

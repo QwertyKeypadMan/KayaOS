@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include "kernel/ksaver.h"
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -15,8 +16,11 @@
 #include "kernel/apic.h"
 #include "kernel/rtc.h"
 #include "kernel/elf_loader.h"
+#include "kernel/process.h"
 #include "kernel/pci/pci.h"
 #include "kernel/driver/storage/ahci.h"
+#include "kernel/driver/audio/ac97.h"
+#include "kernel/audio/audio.h"
 
 /* 🎨 GRAFİK ARAYÜZ KATMANI BAĞLANTISI */
 #include "kernel/gui.h"
@@ -80,6 +84,20 @@ void cpu_enable_sse(void)
     __asm__ volatile("mov %0, %%cr4" :: "r"(cr4));
 }
 
+/* ⚡ Preemptive Multitasking Testi için Arka Plan İş Parçacığı */
+static void demo_bg_worker(void) {
+    uint32_t count = 0;
+    while (1) {
+        count++;
+        if (count % 20 == 0) {
+            kserial_write("[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: ");
+            kserial_write_hex(count);
+            kserial_write("\n");
+        }
+        process_sleep(100); /* 100ms uyuyarak CPU'yu GUI döngüsüne bırakır */
+    }
+}
+
 void kernel_main(uint32_t magic, uint32_t mb_addr)
 {
 	
@@ -131,10 +149,14 @@ void kernel_main(uint32_t magic, uint32_t mb_addr)
         terminal_setcolor(VGA_COLOR_LIGHT_GREY, VGA_COLOR_BLACK);
     }
     apic_timer_init();
+    scheduler_init();
+    process_create_kernel_thread("bg_worker", demo_bg_worker);
     pci_init();
     net_init();
     driver_manager_init();
     ahci_driver_register();
+    ac97_driver_register();
+    audio_init();
     block_init();
     ramfs_init();
     mouse_initialize();
@@ -144,10 +166,14 @@ void kernel_main(uint32_t magic, uint32_t mb_addr)
    
     gui_init();
 
+    /* ⚡ Donanımsal Kesmeleri ve Preemptive Çoklu Görevi Başlat */
+    __asm__ __volatile__("sti");
+
     mouse_packet_t mouse_pkt;
     char kb_char;
     uint8_t kb_scancode;
     bool is_clicked = false;
+    bool is_right_clicked = false;
 	
 	
 
@@ -162,14 +188,20 @@ void kernel_main(uint32_t magic, uint32_t mb_addr)
             if (mouse_y >= (int)graphics_height()) mouse_y = graphics_height() - 1;
 
             is_clicked = mouse_pkt.left_button;
+            is_right_clicked = mouse_pkt.right_button;
+            ksaver_poke();
         }
 
         if (keyboard_try_read_event(&kb_char, &kb_scancode)) {
-            gui_dispatch_key(kb_char, kb_scancode);
+            { bool sv_was_active = ksaver_active(); ksaver_poke();
+              if (!sv_was_active) gui_dispatch_key(kb_char, kb_scancode); }
         }
 
         net_poll();
+        ac97_poll();
 
+        if (ksaver_frame(&is_clicked, &is_right_clicked)) { continue; }
+        gui_set_right_click(is_right_clicked);
         gui_update(mouse_x, mouse_y, is_clicked);
         gui_draw();
     }

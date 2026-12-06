@@ -41,6 +41,10 @@ typedef struct process {
     // Stack & Context
     uint32_t esp;                       // Kernel Stack Pointer
     uint8_t* stack_base;                // Stack Allocation Base (kfree için)
+    uint32_t kernel_stack_top;          // TSS.esp0 için yığın tepesi
+    
+    uint64_t wake_tick;                 // Uyku bitiş tick'i (SLEEPING için)
+    uint32_t time_slice;                // Kalan zaman dilimi (Quantum)
     
     struct process* next;               // Linked list bağlantısı
 } process_t;
@@ -68,5 +72,22 @@ typedef struct {
     size_t used_ram_bytes;              // Kullanılan Toplam RAM
     uint32_t total_processes;           // Aktif süreç sayısı
 } system_stats_t;
+
+/* Preemptive Scheduler & Process API */
+void scheduler_init(void);
+uint32_t scheduler_tick(uint32_t current_esp);
+int process_create_kernel_thread(const char *name, void (*entry_point)(void));
+int process_create_user(const char *name, uint32_t entry_point, uint32_t user_stack_top, uint32_t page_directory);
+
+void process_yield(void);
+void process_sleep(uint32_t ms);
+void process_exit(int code);
+
+process_t* process_get_current(void);
+process_t* process_get(uint32_t pid);
+int kprocess_kill(uint32_t pid);
+int kprocess_suspend(uint32_t pid);
+int kprocess_resume(uint32_t pid);
+int kprocess_set_priority(uint32_t pid, uint32_t new_priority);
 
 #endif

@@ -1,5 +1,5 @@
 /* ============================================================================
- * KayaOS - Dosya Yöneticisi (File Manager)
+ * KayaOS - Sadeleştirilmiş Dosya Yöneticisi (File Manager v2.1)
  * ============================================================================ */
 
 #include "filemanager.h"
@@ -11,18 +11,28 @@
 #include "kernel/kstring.h"
 #include "kernel/keyboard.h"
 #include "kernel/file_assoc.h"
-#include "kernel/notepad.h"   /* Notepad entegrasyonu için eklendi */
+#include "kernel/notepad.h"
+#include "kernel/kzip.h"
 
 /* ----------------------------------------------------------------------------
  * Makrolar ve Sabitler
  * ---------------------------------------------------------------------------- */
-#define MAX_FM_ITEMS     128
-#define ITEM_NAME_LEN    64
-#define SIDEBAR_COUNT    4
-#define ROW_HEIGHT       40   /* 32x32 ikonlar için ideal satır yüksekliği */
-#define SIDEBAR_WIDTH    130
-#define TOOLBAR_HEIGHT   32
-#define STATUSBAR_HEIGHT 24
+#define MAX_FM_ITEMS        128
+#define ITEM_NAME_LEN       64
+
+#define TOOLBAR_HEIGHT      38
+#define COL_HEADER_HEIGHT   24
+#define STATUSBAR_HEIGHT    24
+#define ROW_HEIGHT          36
+
+/* Modern Slate / Dark Tema Renkleri */
+#define FM_COLOR_BG         graphics_rgb(20, 22, 28)
+#define FM_COLOR_TOOLBAR    graphics_rgb(26, 29, 38)
+#define FM_COLOR_CARD       graphics_rgb(32, 36, 48)
+#define FM_COLOR_ACCENT     graphics_rgb(59, 130, 246)  /* Tailwind Accent Blue */
+#define FM_COLOR_BORDER     graphics_rgb(50, 56, 72)
+#define FM_COLOR_TEXT_MAIN  graphics_rgb(243, 244, 246)
+#define FM_COLOR_TEXT_MUTED graphics_rgb(156, 163, 175)
 
 /* ----------------------------------------------------------------------------
  * Veri Yapıları
@@ -33,11 +43,6 @@ typedef struct {
     bool is_dir;
     uint32_t size;
 } fm_item_t;
-
-typedef struct {
-    char label[32];
-    char path[64];
-} fm_sidebar_item_t;
 
 typedef struct {
     int win_id;
@@ -52,23 +57,72 @@ typedef struct {
     int item_count;
     int selected_index;
     int scroll_offset;
-
-    /* Sol Panel (Sidebar) */
-    fm_sidebar_item_t sidebar[SIDEBAR_COUNT];
-    int selected_sidebar;
 } fm_state_t;
 
 static fm_state_t g_fm;
 
+/* Extern GUI Yardımcıları */
+extern void fill_rounded_rect_alpha(int x, int y, int w, int h, int r, uint32_t color, uint8_t alpha);
+
 /* ============================================================================
- * İÇ YARDIMCI FONKSİYONLAR
+ * YARDIMCI VE DÖNÜŞTÜRÜCÜ FONKSİYONLAR
  * ============================================================================ */
 
+static void fm_format_size(uint32_t size, bool is_dir, char *buf, size_t buf_len) {
+    if (is_dir) {
+        k_strlcpy(buf, "Dizin", buf_len);
+        return;
+    }
+
+    if (size < 1024) {
+        char num[16];
+        int val = size, pos = 0;
+        if (val == 0) num[pos++] = '0';
+        else {
+            char temp[16]; int tpos = 0;
+            while (val > 0) { temp[tpos++] = '0' + (val % 10); val /= 10; }
+            while (tpos > 0) { num[pos++] = temp[--tpos]; }
+        }
+        num[pos] = '\0';
+        k_strlcpy(buf, num, buf_len);
+        k_strlcat(buf, " B", buf_len);
+    } else if (size < 1024 * 1024) {
+        uint32_t kb = size / 1024;
+        char num[16];
+        int val = kb, pos = 0;
+        if (val == 0) num[pos++] = '0';
+        else {
+            char temp[16]; int tpos = 0;
+            while (val > 0) { temp[tpos++] = '0' + (val % 10); val /= 10; }
+            while (tpos > 0) { num[pos++] = temp[--tpos]; }
+        }
+        num[pos] = '\0';
+        k_strlcpy(buf, num, buf_len);
+        k_strlcat(buf, " KB", buf_len);
+    } else {
+        uint32_t mb = size / (1024 * 1024);
+        char num[16];
+        int val = mb, pos = 0;
+        if (val == 0) num[pos++] = '0';
+        else {
+            char temp[16]; int tpos = 0;
+            while (val > 0) { temp[tpos++] = '0' + (val % 10); val /= 10; }
+            while (tpos > 0) { num[pos++] = temp[--tpos]; }
+        }
+        num[pos] = '\0';
+        k_strlcpy(buf, num, buf_len);
+        k_strlcat(buf, " MB", buf_len);
+    }
+}
+
+/* Sadece folder.png ve file.png Kullanan İkon Çizim Fonksiyonu */
 static void fm_draw_icon(int x, int y, bool is_dir) {
     if (is_dir) {
-        bmp_draw_asset("folder.png", x, y, true);
+       gui_draw_png("folder.png", x, y);
+        
     } else {
-        bmp_draw_asset("file.bmp", x, y, true);
+       gui_draw_png("file.png", x, y);
+        
     }
 }
 
@@ -131,12 +185,76 @@ void fm_open_selected(void) {
     k_strlcat(full_path, item->name, sizeof(full_path));
 
     if (item->is_dir) {
-        /* Dizin ise Klasöre Gir */
         fm_change_directory(item->node_id, full_path);
-    } else {
-        /* Dosya ise Doğrudan Notepad İle Aç */
-        notepad_open(full_path);
+        return;
     }
+
+    /* .zip uzantili dosyalar: notepad yerine ayni dizine cikart */
+    size_t name_len = k_strlen(item->name);
+    if (name_len > 4 &&
+        (item->name[name_len - 4] == '.') &&
+        (item->name[name_len - 3] == 'z' || item->name[name_len - 3] == 'Z') &&
+        (item->name[name_len - 2] == 'i' || item->name[name_len - 2] == 'I') &&
+        (item->name[name_len - 1] == 'p' || item->name[name_len - 1] == 'P')) {
+
+        const ramfs_node_t *znode = ramfs_get(item->node_id);
+        if (!znode) {
+            gui_notify("Zip dosyasi okunamadi");
+            return;
+        }
+
+        kzip_archive_t archive;
+        int entry_count = kzip_open((const uint8_t *)znode->data, znode->size, &archive);
+        if (entry_count < 0) {
+            gui_notify("Gecersiz veya desteklenmeyen .zip");
+            return;
+        }
+
+        char dest_folder[ITEM_NAME_LEN];
+        k_strlcpy(dest_folder, item->name, sizeof(dest_folder));
+        dest_folder[name_len - 4] = '\0'; /* ".zip" kirp */
+
+        int extracted = kzip_extract_all_to_ramfs(&archive, g_fm.current_node, dest_folder);
+        if (extracted >= 0) {
+            char msg[96];
+            k_strlcpy(msg, "Zip cikartildi: ", sizeof(msg));
+            k_strlcat(msg, dest_folder, sizeof(msg));
+            gui_notify(msg);
+            if (archive.skipped_count > 0) {
+                gui_notify("Bazi girdiler atlandi (desteklenmeyen format)");
+            }
+        } else {
+            gui_notify("Zip cikartma basarisiz");
+        }
+
+        fm_refresh_list();
+        return;
+    }
+
+    notepad_open(full_path);
+}
+
+static void fm_go_up_directory(void) {
+    if (k_streq(g_fm.cwd_path, "/")) return;
+
+    int len = (int)k_strlen(g_fm.cwd_path);
+    int last_slash = -1;
+    
+    for (int s = len - 1; s >= 0; s--) {
+        if (g_fm.cwd_path[s] == '/') {
+            last_slash = s;
+            break;
+        }
+    }
+
+    if (last_slash > 0) {
+        g_fm.cwd_path[last_slash] = '\0';
+    } else {
+        k_strlcpy(g_fm.cwd_path, "/", sizeof(g_fm.cwd_path));
+    }
+
+    int parent = ramfs_resolve(ramfs_root(), g_fm.cwd_path);
+    fm_change_directory(parent >= 0 ? parent : ramfs_root(), g_fm.cwd_path);
 }
 
 /* ============================================================================
@@ -144,81 +262,69 @@ void fm_open_selected(void) {
  * ============================================================================ */
 
 void fm_draw_toolbar(int cx, int cy, int cw) {
-    uint32_t bg_col   = graphics_rgb(45, 48, 55);
-    uint32_t btn_col  = graphics_rgb(60, 65, 75);
-    uint32_t text_col = graphics_rgb(240, 240, 240);
-    uint32_t path_bg  = graphics_rgb(25, 28, 32);
+    graphics_fill_rect(cx, cy, cw, TOOLBAR_HEIGHT, FM_COLOR_TOOLBAR);
+    graphics_fill_rect(cx, cy + TOOLBAR_HEIGHT - 1, cw, 1, FM_COLOR_BORDER);
 
-    graphics_fill_rect(cx, cy, cw, TOOLBAR_HEIGHT, bg_col);
+    /* Geri / Üst Dizin Butonu */
+    fill_rounded_rect_alpha(cx + 8, cy + 6, 28, 26, 6, FM_COLOR_CARD, 255);
+    ui_draw_text("^", cx + 18, cy + 11, FM_COLOR_TEXT_MAIN, FM_COLOR_CARD, 13.0f);
 
-    /* Geri ve Üst Dizin Butonları */
-    graphics_fill_rect(cx + 6, cy + 4, 24, 24, btn_col);
-    ui_draw_text("<", cx + 13, cy + 5, text_col, btn_col, 14.0f);
+    /* Yenileme Butonu */
+    fill_rounded_rect_alpha(cx + 42, cy + 6, 28, 26, 6, FM_COLOR_CARD, 255);
+    ui_draw_text("R", cx + 52, cy + 11, FM_COLOR_TEXT_MAIN, FM_COLOR_CARD, 12.0f);
 
-    graphics_fill_rect(cx + 34, cy + 4, 24, 24, btn_col);
-    ui_draw_text("^", cx + 41, cy + 5, text_col, btn_col, 14.0f);
+    /* Adres Çubuğu Container */
+    int path_x = cx + 78;
+    int path_w = cw - 86;
+    fill_rounded_rect_alpha(path_x, cy + 6, path_w, 26, 6, FM_COLOR_BG, 255);
+    graphics_draw_rounded_rect(path_x, cy + 6, path_w, 26, 6, FM_COLOR_BORDER);
 
-    /* Adres Çubuğu */
-    graphics_fill_rect(cx + 64, cy + 4, cw - 70, 24, path_bg);
-    ui_draw_text(g_fm.cwd_path, cx + 72, cy + 6, text_col, path_bg, 13.0f);
-}
-
-void fm_draw_sidebar(int cx, int cy, int ch) {
-    uint32_t bg_col     = graphics_rgb(32, 35, 42);
-    uint32_t text_col   = graphics_rgb(210, 215, 225);
-    uint32_t sel_bg     = graphics_rgb(50, 75, 115);
-    uint32_t border_col = graphics_rgb(20, 22, 26);
-
-    graphics_fill_rect(cx, cy, SIDEBAR_WIDTH, ch, bg_col);
-
-    int item_y = cy + 6;
-    for (int i = 0; i < SIDEBAR_COUNT; i++) {
-        uint32_t current_bg = (g_fm.selected_sidebar == i) ? sel_bg : bg_col;
-        
-        if (g_fm.selected_sidebar == i) {
-            graphics_fill_rect(cx + 4, item_y, SIDEBAR_WIDTH - 8, 36, current_bg);
-        }
-
-        /* Simge ve Metin Çizimi */
-        fm_draw_icon(cx + 8, item_y + 2, true);
-        ui_draw_text(g_fm.sidebar[i].label, cx + 48, item_y + 11, text_col, current_bg, 13.0f);
-        
-        item_y += ROW_HEIGHT;
-    }
-
-    /* Sol / Sağ Panel Ayırıcı Çizgi */
-    graphics_fill_rect(cx + SIDEBAR_WIDTH - 1, cy, 1, ch, border_col);
+    /* Adres Metni */
+    ui_draw_text(g_fm.cwd_path, path_x + 10, cy + 11, FM_COLOR_TEXT_MAIN, FM_COLOR_BG, 12.0f);
 }
 
 void fm_draw_file_list(int cx, int cy, int cw, int ch) {
-    uint32_t bg_col   = graphics_rgb(20, 22, 26);
-    uint32_t text_col = graphics_rgb(225, 225, 230);
-    uint32_t sel_bg   = graphics_rgb(45, 90, 160);
-    uint32_t sel_text = graphics_rgb(255, 255, 255);
+    /* 1. Tablo Başlığı */
+    graphics_fill_rect(cx, cy, cw, COL_HEADER_HEIGHT, FM_COLOR_TOOLBAR);
+    graphics_fill_rect(cx, cy + COL_HEADER_HEIGHT - 1, cw, 1, FM_COLOR_BORDER);
 
-    graphics_fill_rect(cx, cy, cw, ch, bg_col);
+    ui_draw_text("Ad", cx + 44, cy + 5, FM_COLOR_TEXT_MUTED, FM_COLOR_TOOLBAR, 11.0f);
+    ui_draw_text("Boyut", cx + (cw - 110), cy + 5, FM_COLOR_TEXT_MUTED, FM_COLOR_TOOLBAR, 11.0f);
 
-    int visible_rows = ch / ROW_HEIGHT;
+    /* 2. Liste Gövdesi */
+    int list_y = cy + COL_HEADER_HEIGHT;
+    int list_h = ch - COL_HEADER_HEIGHT;
+
+    graphics_fill_rect(cx, list_y, cw, list_h, FM_COLOR_BG);
+
+    int visible_rows = list_h / ROW_HEIGHT;
     int start_index  = g_fm.scroll_offset;
     int end_index    = start_index + visible_rows;
-    
-    if (end_index > g_fm.item_count) {
-        end_index = g_fm.item_count;
-    }
+    if (end_index > g_fm.item_count) end_index = g_fm.item_count;
 
-    int draw_y = cy + 6;
+    int draw_y = list_y + 4;
     for (int i = start_index; i < end_index; i++) {
         bool is_selected = (i == g_fm.selected_index);
-        uint32_t row_bg  = is_selected ? sel_bg : bg_col;
-        uint32_t row_fg  = is_selected ? sel_text : text_col;
-
+        
         if (is_selected) {
-            graphics_fill_rect(cx + 2, draw_y, cw - 4, 36, row_bg);
+            fill_rounded_rect_alpha(cx + 6, draw_y, cw - 12, ROW_HEIGHT - 4, 6, FM_COLOR_ACCENT, 200);
         }
 
-        /* Simge ve Dosya Adı Çizimi */
-        fm_draw_icon(cx + 8, draw_y + 2, g_fm.items[i].is_dir);
-        ui_draw_text(g_fm.items[i].name, cx + 48, draw_y + 11, row_fg, row_bg, 13.0f);
+        uint32_t row_fg = is_selected ? graphics_rgb(255, 255, 255) : FM_COLOR_TEXT_MAIN;
+        uint32_t row_bg = is_selected ? FM_COLOR_ACCENT : FM_COLOR_BG;
+
+        /* Sadece folder.png ve file.png İkon Çizimi */
+        fm_draw_icon(cx + 12, draw_y + 4, g_fm.items[i].is_dir);
+
+        /* Dosya / Dizin Adı */
+        ui_draw_text(g_fm.items[i].name, cx + 44, draw_y + 9, row_fg, row_bg, 12.0f);
+
+        /* Boyut Bilgisi */
+        char size_str[32];
+        fm_format_size(g_fm.items[i].size, g_fm.items[i].is_dir, size_str, sizeof(size_str));
+        ui_draw_text(size_str, cx + (cw - 110), draw_y + 9, 
+                     is_selected ? graphics_rgb(230, 230, 230) : FM_COLOR_TEXT_MUTED, 
+                     row_bg, 11.0f);
 
         draw_y += ROW_HEIGHT;
     }
@@ -226,109 +332,75 @@ void fm_draw_file_list(int cx, int cy, int cw, int ch) {
 
 void fm_draw_statusbar(int cx, int cy, int cw, int ch) {
     (void)ch;
-    uint32_t bg_col   = graphics_rgb(32, 35, 42);
-    uint32_t text_col = graphics_rgb(170, 175, 185);
-
-    graphics_fill_rect(cx, cy, cw, STATUSBAR_HEIGHT, bg_col);
+    graphics_fill_rect(cx, cy, cw, STATUSBAR_HEIGHT, FM_COLOR_TOOLBAR);
+    graphics_fill_rect(cx, cy, cw, 1, FM_COLOR_BORDER);
 
     char status_str[128];
     if (g_fm.selected_index >= 0 && g_fm.selected_index < g_fm.item_count) {
         k_strlcpy(status_str, "Secili: ", sizeof(status_str));
         k_strlcat(status_str, g_fm.items[g_fm.selected_index].name, sizeof(status_str));
+        
+        if (!g_fm.items[g_fm.selected_index].is_dir) {
+            k_strlcat(status_str, " (", sizeof(status_str));
+            char sz_buf[32];
+            fm_format_size(g_fm.items[g_fm.selected_index].size, false, sz_buf, sizeof(sz_buf));
+            k_strlcat(status_str, sz_buf, sizeof(status_str));
+            k_strlcat(status_str, ")", sizeof(status_str));
+        }
     } else {
         k_strlcpy(status_str, "Toplam Oge: ", sizeof(status_str));
         
         char count_buf[16];
-        int val = g_fm.item_count;
-        int pos = 0;
-
-        if (val == 0) {
-            count_buf[pos++] = '0';
-        } else {
-            char temp[16];
-            int tpos = 0;
-            while (val > 0) {
-                temp[tpos++] = '0' + (val % 10);
-                val /= 10;
-            }
-            while (tpos > 0) {
-                count_buf[pos++] = temp[--tpos];
-            }
+        int val = g_fm.item_count, pos = 0;
+        if (val == 0) count_buf[pos++] = '0';
+        else {
+            char temp[16]; int tpos = 0;
+            while (val > 0) { temp[tpos++] = '0' + (val % 10); val /= 10; }
+            while (tpos > 0) { count_buf[pos++] = temp[--tpos]; }
         }
         count_buf[pos] = '\0';
         k_strlcat(status_str, count_buf, sizeof(status_str));
     }
 
-    ui_draw_text(status_str, cx + 10, cy + 4, text_col, bg_col, 13.0f);
+    ui_draw_text(status_str, cx + 12, cy + 5, FM_COLOR_TEXT_MUTED, FM_COLOR_TOOLBAR, 11.0f);
 }
 
 /* ============================================================================
- * ETKİLEŞİM VE GİRDİ YÖNETİMİ
+ * ETKİLEŞİM VE KLAVYE / FARE YÖNETİMİ
  * ============================================================================ */
 
 void fm_draw(gui_window_t *win, int cx, int cy, int cw, int ch) {
     (void)win;
 
-    /* Arka Plan */
-    graphics_fill_rect(cx, cy, cw, ch, graphics_rgb(20, 22, 26));
+    graphics_fill_rect(cx, cy, cw, ch, FM_COLOR_BG);
 
-    /* Bileşenleri Çiz */
     int content_h = ch - TOOLBAR_HEIGHT - STATUSBAR_HEIGHT;
     
     fm_draw_toolbar(cx, cy, cw);
-    fm_draw_sidebar(cx, cy + TOOLBAR_HEIGHT, content_h);
-    fm_draw_file_list(cx + SIDEBAR_WIDTH, cy + TOOLBAR_HEIGHT, cw - SIDEBAR_WIDTH, content_h);
+    fm_draw_file_list(cx, cy + TOOLBAR_HEIGHT, cw, content_h);
     fm_draw_statusbar(cx, cy + ch - STATUSBAR_HEIGHT, cw, STATUSBAR_HEIGHT);
 }
 
 void fm_handle_mouse(int win_id, int mouse_x, int mouse_y, uint8_t buttons) {
     if (win_id != g_fm.win_id || !(buttons & 0x01)) return;
 
-    /* 1. Araç Çubuğu (Toolbar) Etkileşimi */
+    /* 1. Araç Çubuğu Etkileşimi */
     if (mouse_y >= 0 && mouse_y < TOOLBAR_HEIGHT) {
-        if (mouse_x >= 34 && mouse_x <= 58) {
-            /* Üst Dizin Butonu (^) */
-            if (!k_streq(g_fm.cwd_path, "/")) {
-                int len = (int)k_strlen(g_fm.cwd_path);
-                int last_slash = -1;
-                
-                for (int s = len - 1; s >= 0; s--) {
-                    if (g_fm.cwd_path[s] == '/') {
-                        last_slash = s;
-                        break;
-                    }
-                }
-
-                if (last_slash > 0) {
-                    g_fm.cwd_path[last_slash] = '\0';
-                } else {
-                    k_strlcpy(g_fm.cwd_path, "/", sizeof(g_fm.cwd_path));
-                }
-
-                int parent = ramfs_resolve(ramfs_root(), g_fm.cwd_path);
-                fm_change_directory(parent >= 0 ? parent : ramfs_root(), g_fm.cwd_path);
-            }
+        if (mouse_x >= 8 && mouse_x <= 36) {
+            fm_go_up_directory();
+        } else if (mouse_x >= 42 && mouse_x <= 70) {
+            fm_refresh_list();
         }
         return;
     }
 
     int content_top = TOOLBAR_HEIGHT;
-    int content_bottom = 360 - STATUSBAR_HEIGHT;
+    int content_bottom = 420 - STATUSBAR_HEIGHT;
 
-    /* 2. Sol Panel (Sidebar) Etkileşimi */
-    if (mouse_x >= 0 && mouse_x < SIDEBAR_WIDTH && mouse_y >= content_top && mouse_y < content_bottom) {
-        int idx = (mouse_y - content_top - 6) / ROW_HEIGHT;
-        if (idx >= 0 && idx < SIDEBAR_COUNT) {
-            g_fm.selected_sidebar = idx;
-            int target = ramfs_resolve(ramfs_root(), g_fm.sidebar[idx].path);
-            fm_change_directory(target >= 0 ? target : ramfs_root(), g_fm.sidebar[idx].path);
-        }
-        return;
-    }
-
-    /* 3. Sağ Panel (Dosya Listesi) Etkileşimi */
-    if (mouse_x >= SIDEBAR_WIDTH && mouse_y >= content_top && mouse_y < content_bottom) {
-        int clicked_row = (mouse_y - content_top - 6) / ROW_HEIGHT + g_fm.scroll_offset;
+    /* 2. Tam Genişlikte Dosya Listesi Etkileşimi */
+    int list_top = content_top + COL_HEADER_HEIGHT;
+    if (mouse_y >= list_top && mouse_y < content_bottom) {
+        int clicked_row = (mouse_y - list_top - 4) / ROW_HEIGHT + g_fm.scroll_offset;
         
         if (clicked_row >= 0 && clicked_row < g_fm.item_count) {
             if (g_fm.selected_index == clicked_row) {
@@ -341,12 +413,34 @@ void fm_handle_mouse(int win_id, int mouse_x, int mouse_y, uint8_t buttons) {
     }
 }
 
+void fm_handle_key(int win_id, char ch, uint8_t scancode) {
+    if (win_id != g_fm.win_id) return;
+
+    (void)ch;
+
+    if (scancode == 0x48) { /* YUKARI OK */
+        if (g_fm.selected_index > 0) {
+            g_fm.selected_index--;
+        }
+    } else if (scancode == 0x50) { /* AŞAĞI OK */
+        if (g_fm.selected_index < g_fm.item_count - 1) {
+            g_fm.selected_index++;
+        }
+    } else if (scancode == 0x1C) { /* ENTER */
+        fm_open_selected();
+    } else if (scancode == 0x0E) { /* BACKSPACE */
+        fm_go_up_directory();
+    } else if (scancode == 0x3F || ch == 'r' || ch == 'R') { /* F5 / R */
+        fm_refresh_list();
+    }
+}
+
 void fm_update(void) {
-    /* İhtiyaç halinde periyodik güncelleme mantığı */
+    /* Periyodik güncelleme mantığı */
 }
 
 /* ============================================================================
- * UYGULAMA YAŞAM DÖNGÜSÜ (OPEN / CLOSE)
+ * UYGULAMA YAŞAM DÖNGÜSÜ
  * ============================================================================ */
 
 static void fm_on_close(int win_id) {
@@ -357,29 +451,18 @@ static void fm_on_close(int win_id) {
 void fm_open(void) {
     if (g_fm.active) return;
 
-    int win = opa_window_create("Dosya Yoneticisi", 560, 360, (void*)fm_draw);
+    int win = opa_window_create("Dosya Yoneticisi", 640, 420, (void*)fm_draw);
     if (win < 0) return;
 
     g_fm.win_id = win;
     g_fm.active = true;
-    g_fm.selected_sidebar = 0;
 
-    /* Sol Panel Hızlı Erişim Tanımları */
-    k_strlcpy(g_fm.sidebar[0].label, "Kok Dizin", sizeof(g_fm.sidebar[0].label));
-    k_strlcpy(g_fm.sidebar[0].path, "/", sizeof(g_fm.sidebar[0].path));
-
-    k_strlcpy(g_fm.sidebar[1].label, "Masaustu", sizeof(g_fm.sidebar[1].label));
-    k_strlcpy(g_fm.sidebar[1].path, "/desktop", sizeof(g_fm.sidebar[1].path));
-
-    k_strlcpy(g_fm.sidebar[2].label, "Belgeler", sizeof(g_fm.sidebar[2].label));
-    k_strlcpy(g_fm.sidebar[2].path, "/documents", sizeof(g_fm.sidebar[2].path));
-
-    k_strlcpy(g_fm.sidebar[3].label, "Sistem", sizeof(g_fm.sidebar[3].label));
-    k_strlcpy(g_fm.sidebar[3].path, "/system", sizeof(g_fm.sidebar[3].path));
-
-    /* Başlangıç Dizini (Root) */
+    /* Başlangıç Dizini */
     fm_change_directory(ramfs_root(), "/");
 
+    /* Callback Bağlantıları */
+    gui_set_mouse_callback(win, fm_handle_mouse);
+    gui_set_key_callback(win, fm_handle_key);
     gui_set_close_callback(win, fm_on_close);
 }
 

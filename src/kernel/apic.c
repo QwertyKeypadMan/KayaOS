@@ -2,10 +2,14 @@
 #include "kernel/io.h"
 
 /* LAPIC Register Offsetleri */
+#define LAPIC_EOI            0x0B0
+#define LAPIC_SVR            0x0F0
 #define LAPIC_LVT_TIMER      0x320
 #define LAPIC_TIMER_ICR      0x380
 #define LAPIC_TIMER_CCR      0x390
 #define LAPIC_TIMER_DIV      0x3E0
+
+#define APIC_SW_ENABLE       0x100
 
 /* LVT Timer Modları */
 #define LVT_TIMER_MASKED     0x10000    /* Kesmeleri sustur (Sadece sayac olarak kullan) */
@@ -27,6 +31,34 @@ static inline void lapic_write(uint32_t offset, uint32_t value) {
 
 static inline uint32_t lapic_read(uint32_t offset) {
     return *((volatile uint32_t *)(0xFEE00000 + offset));
+}
+
+void lapic_eoi(void) {
+    lapic_write(LAPIC_EOI, 0);
+}
+
+/* Eski 8259 PIC'i sustur: Aksi takdirde IRQ 0 (Timer) unmapped haliyle Vektör 8'e (Double Fault) düşer! */
+void disable_legacy_pic(void) {
+    /* ICW1: Başlatma dizisi */
+    outb(0x20, 0x11);
+    outb(0xA0, 0x11);
+    /* ICW2: Master PIC'i 0x20'ye, Slave'i 0x28'e taşı (İstisnalarla çakışmasın) */
+    outb(0x21, 0x20);
+    outb(0xA1, 0x28);
+    /* ICW3: Cascade bağlantısı */
+    outb(0x21, 0x04);
+    outb(0xA1, 0x02);
+    /* ICW4: 8086 modu */
+    outb(0x21, 0x01);
+    outb(0xA1, 0x01);
+    /* Tüm PIC hatlarını maskele (Tamamen sustur) */
+    outb(0x21, 0xFF);
+    outb(0xA1, 0xFF);
+}
+
+void lapic_init(void) {
+    /* Spurious Interrupt Vector Register (SVR): Bit 8 = 1 (APIC Yazılımsal Aktif) */
+    lapic_write(LAPIC_SVR, APIC_SW_ENABLE | 0xFF);
 }
 
 /* PIT Kanal 2'yi kullanarak IRQ tetiklemeden tam 10ms bekleten fonksiyon */
@@ -86,6 +118,10 @@ void apic_delay_ms(uint32_t ms) {
 
 /* APIC Timer'i kalibre edip baslatan Ana Fonksiyon */
 void apic_timer_init(void) {
+    /* 0. Eski 8259 PIC'i tamamen sustur ve APIC'i aktif et */
+    disable_legacy_pic();
+    lapic_init();
+
     /* 1. Timer hizini 16'ya bol */
     lapic_write(LAPIC_TIMER_DIV, DIVIDER_16);
 

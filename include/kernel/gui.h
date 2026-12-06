@@ -15,6 +15,24 @@ extern "C" {
 #define GUI_MENU_MAX_TITLES  8
 #define GUI_MENUBAR_HEIGHT   24
 
+#define COLOR_BG_DARK        graphics_rgb(10, 11, 14)     /* Derin OLED Siyahı */
+#define COLOR_TOPBAR_BG      graphics_rgb(18, 20, 26)     /* Şeffaf Cam Görev Çubuğu */
+#define COLOR_WIN_BG         graphics_rgb(20, 22, 28)     /* Pencere İç Gövdesi */
+#define COLOR_WIN_TITLE_ACT  graphics_rgb(32, 36, 48)     /* Aktif Pencere Başlık Çubuğu */
+#define COLOR_WIN_TITLE_INA  graphics_rgb(22, 24, 32)     /* Pasif Başlık Çubuğu */
+#define COLOR_BORDER_SUBTLE  graphics_rgb(50, 56, 72)     /* İnce Glassmorphic Kenarlık */
+#define COLOR_ACCENT_BLUE    graphics_rgb(59, 130, 246)   /* Canlı Mavi Vurgu (Tailwind-style) */
+#define COLOR_HOVER_BG       graphics_rgb(42, 48, 64)     /* Yumuşak Hover Arka Planı */
+#define COLOR_TEXT_MAIN      graphics_rgb(243, 244, 246)   /* Yüksek Kontrast Ana Metin */
+#define COLOR_TEXT_MUTED     graphics_rgb(156, 163, 175)   /* Sönük/İkincil Metin */
+
+/* Ek Vurgu ve Işık Renkleri */
+#define COLOR_ACCENT_GLOW    graphics_rgb(96, 165, 250)   /* Aktif Pencere Üst Çizgisi */
+#define COLOR_ACCENT_RED     graphics_rgb(239, 68, 68)
+#define COLOR_ACCENT_YELLOW  graphics_rgb(245, 158, 11)
+#define COLOR_ACCENT_GREEN   graphics_rgb(34, 197, 94)
+#define COLOR_GLASS_HI       graphics_rgb(255, 255, 255)
+
 /* =========================================================================
  * VERİ YAPILARI VE TİP TANIMLARI
  * ========================================================================= */
@@ -33,7 +51,22 @@ typedef struct gui_window {
     int drag_off_x, drag_off_y;
     bool is_app;
     gui_draw_cb_t draw_cb;
+
+    /* Serbest yeniden boyutlandirma (kenardan surukleme) durumu */
+    bool resizing;
+    int  resize_edge;           /* GUI_RESIZE_LEFT/RIGHT/BOTTOM bit maskesi */
+    int  resize_start_mouse_x;
+    int  resize_start_mouse_y;
+    int  resize_orig_x, resize_orig_y;
+    int  resize_orig_w, resize_orig_h;
 } gui_window_t;
+
+/* Yeniden boyutlandirma kenar bit maskeleri (gui.c icinde kullanilir,
+ * disariya da acik ki gerekirse baska modul de referans verebilsin). */
+#define GUI_RESIZE_NONE    0
+#define GUI_RESIZE_LEFT    1
+#define GUI_RESIZE_RIGHT   2
+#define GUI_RESIZE_BOTTOM  4
 
 /* Menü Elemanı Yapısı */
 typedef struct {
@@ -83,6 +116,13 @@ void gui_init(void);
  * @brief Fare girdilerini ve GUI durumunu günceller.
  */
 void gui_update(int mouse_x, int mouse_y, bool mouse_clicked);
+
+/**
+ * @brief Sag tik (right-click) durumunu GUI'ye bildirir. gui_update()'in
+ *        imzasi degismesin diye ayri bir setter olarak eklendi -- kernel
+ *        ana dongusu bunu HER KAREDE, gui_update()'ten hemen once cagirmali.
+ */
+void gui_set_right_click(bool right_down);
 
 /**
  * @brief Tüm masaüstünü, görev çubuğunu, pencereleri ve LVGL içeriklerini ekrana çizer.

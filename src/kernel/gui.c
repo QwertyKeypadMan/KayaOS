@@ -15,8 +15,12 @@
 #include "kernel/acpi/acpi_power.h"
 #include "png_file.h"
 #include <png.h>
+#include <jpeglib.h>
+#include <jerror.h>
+#include <setjmp.h>
 #include "kernel/ksnake.h"
 #include "kernel/tetris.h"
+#include <hb.h>
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -31,6 +35,7 @@ extern void kterm_open(void);
 extern void kbrowser_open(void);
 extern void fm_open(void);
 extern void taskmgr_open(void);
+extern void sysinfo_open(void);
 extern void kaya_designer_ui_open(void);
 extern void settings_open(void);
 extern void snake_open(void);
@@ -89,7 +94,7 @@ extern void kfree(void *ptr);
 /* =========================================================================
  * PNG ASSET CACHING SYSTEM
  * ========================================================================= */
-#define PNG_CACHE_MAX_ENTRIES 16
+#define PNG_CACHE_MAX_ENTRIES 64
 
 typedef struct {
     char asset_name[64];
@@ -113,6 +118,7 @@ typedef enum {
 typedef struct {
     bool is_minimized;
     bool is_maximized;
+    bool is_snapped;        /* Kenara yaslanmis (sol/sag yari-ekran) mi? */
     int saved_x;
     int saved_y;
     int saved_w;
@@ -127,8 +133,8 @@ typedef struct {
 } win_extra_t;
 
 static win_extra_t g_win_extra[4];
-static char g_current_wallpaper[64] = "wallpaper.png";
-static char g_current_cursor[64]    = "cursor.bmp";
+static char g_current_wallpaper[64] = "wallpaper.jpeg";
+static char g_current_cursor[64]    = "cursorwhite.png";
 
 /* =========================================================================
  * WALLPAPER CACHING & DOUBLE BUFFERING SISTEMI
@@ -156,7 +162,7 @@ static void init_wallpaper_cache(int w, int h) {
 
     const asset_t *wp_asset = asset_find(g_current_wallpaper);
     if (wp_asset != NULL) {
-        gui_draw_png(g_current_wallpaper, 0, 0);
+        gui_draw_image(g_current_wallpaper, 0, 0);
     } else {
         graphics_fill_rect(0, 0, w, h, COLOR_BG_DARK);
     }
@@ -183,7 +189,7 @@ static void draw_wallpaper(void) {
     } else {
         const asset_t *wp_asset = asset_find(g_current_wallpaper);
         if (wp_asset != NULL) {
-            gui_draw_png(g_current_wallpaper, 0, 0);
+            gui_draw_image(g_current_wallpaper, 0, 0);
         } else {
             graphics_fill_rect(0, 0, w, h, COLOR_BG_DARK);
         }
@@ -476,6 +482,19 @@ void kserial_write_dec(uint32_t value) {
  * ========================================================================= */
 #define GUI_MAX_WINDOWS        4
 #define GUI_TITLEBAR_HEIGHT    28
+
+/* Serbest yeniden boyutlandirma ayarlari */
+#define GUI_RESIZE_MARGIN      6    /* kenardan bu kadar px icinde/disinda yakalanir */
+#define GUI_RESIZE_MIN_W       220
+#define GUI_RESIZE_MIN_H       140
+
+/* Kenara-yaslama (snap) ayarlari */
+#define GUI_SNAP_EDGE_THRESHOLD 8    /* ekran kenarina bu kadar px kala tetiklenir */
+#define GUI_SNAP_NONE           0
+#define GUI_SNAP_LEFT           1
+#define GUI_SNAP_RIGHT          2
+
+static int g_snap_preview = GUI_SNAP_NONE;
 #define GUI_CURSOR_H           20
 
 #define GUI_DOCK_ICON_IMG       32   /* uygulama ikon görselinin gerçek boyutu (px) */
@@ -491,7 +510,6 @@ void kserial_write_dec(uint32_t value) {
 #define GUI_DOCK_DRAG_THRESHOLD_SQ 64
 #define GUI_DOCK_CLOCK_GAP      14
 #define GUI_DOCK_CLOCK_W        50
-/* ---- LAUNCHPAD (Baslat Menusu, macOS + Windows 8.1 karisimi) ---- */
 #define GUI_LP_COLS             4
 #define GUI_LP_CELL_W           96
 #define GUI_LP_CELL_H          104
@@ -698,8 +716,8 @@ static void launch_by_ref(const char *ref) {
     else if (k_streq(ref, "builtin:filemanager")) fm_open();
     else if (k_streq(ref, "builtin:taskmanager")) taskmgr_open();
     else if (k_streq(ref, "builtin:notepad")) notepad_open(NULL);
-    else if (k_streq(ref, "builtin:designer-ui")) kaya_designer_ui_open();
     else if (k_streq(ref, "builtin:settings")) settings_open();
+	else if (k_streq(ref, "builtin:sysinfo")) sysinfo_open();
     else opa_run(0, ref);
 }
 
@@ -750,6 +768,21 @@ static void dock_pin_append(const char *label, const char *ref, const char *icon
     k_strlcpy(p->ref, ref, sizeof(p->ref));
     if (icon_png && icon_png[0]) {
         k_strlcpy(p->icon_png, icon_png, sizeof(p->icon_png));
+        { /* menuden gelen "xxxbig.png" -> dock icin "xxx.png" */
+            size_t ilen = k_strlen(p->icon_png);
+            if (ilen > 7 && k_streq(p->icon_png + ilen - 7, "big.png")) {
+                k_strlcpy(p->icon_png + ilen - 7, ".png", 5);
+            }
+        }
+        /* Menuden gelen "xxxbig.png" ikonunu dock icin "xxx.png"ye cevir */
+        size_t ilen = k_strlen(p->icon_png);
+        if (ilen > 7 && k_streq(p->icon_png + ilen - 7, "big.png")) {
+            p->icon_png[ilen - 7] = '.';
+            p->icon_png[ilen - 6] = 'p';
+            p->icon_png[ilen - 5] = 'n';
+            p->icon_png[ilen - 4] = 'g';
+            p->icon_png[ilen - 3] = '\0';
+        }
     } else {
         p->icon_png[0] = '\0';
     }
@@ -772,7 +805,7 @@ static void dock_remove_pin_at(int idx) {
 static void dock_init_defaults(void) {
     g_dock_pin_count = 0;
     dock_pin_append("Terminal", "builtin:terminal", "terminal.png", NULL, false);
-    dock_pin_append("Dosya Yoneticisi", "builtin:filemanager", "filemng.png", NULL, false);
+    dock_pin_append("Dosya Yöneticisi", "builtin:filemanager", "filemng.png", NULL, false);
     dock_pin_append("Notepad", "builtin:notepad", "notepad.png", NULL, false);
     dock_pin_append("Ayarlar", "builtin:settings", "settings.png", NULL, false);
 }
@@ -885,11 +918,6 @@ static void dock_activate_slot(int slot_idx) {
 
 static void draw_dock_content(int dx, int dy, int dw, int dh, int hovered, int drag_hide_pin,
                                const char *clock_text) {
-    /* Chrome OS tarzı duz, yere birlesik OPAK koyu panel.
-     * NOT: Onceden fill_rounded_rect_alpha(..., 220) ile YARI SAYDAM
-     * ciziliyordu -- tam ekran genisliginde (1024px) alpha-blend her
-     * karede kare suresinin buyuk kismini (~15ms) yiyordu. graphics_fill_rect
-     * OPAK oldugu icin piksel basina sadece bir yazma yapar, cok daha ucuz. */
     graphics_fill_rect(dx, dy, dw, dh, COLOR_TOPBAR_BG);
     
     /* Üst tarafa ince ayırıcı çizgi */
@@ -938,27 +966,21 @@ static void draw_dock_content(int dx, int dy, int dw, int dh, int hovered, int d
     }
 
     /* Saat ve Sistem Tepsisi (Chrome OS tarzı sağ alt kapsül) */
-    int tray_w = GUI_DOCK_CLOCK_W + 16;
+       int tray_w = GUI_DOCK_CLOCK_W + 16;
     int tray_x = dx + dw - GUI_DOCK_PAD_X - tray_w;
-    int tray_y = dy + 5;
     int tray_h = dh - 10;
+    int tray_y = dy + (dh - tray_h) / 2;  /* K-G ortalama: gorev cubugunun Y boyutuna gore */
+
 
     fill_rounded_rect_alpha(tray_x, tray_y, tray_w, tray_h, 12, graphics_rgb(35, 35, 35), 230);
     graphics_draw_rounded_rect(tray_x, tray_y, tray_w, tray_h, 12, COLOR_BORDER_SUBTLE);
 
-    ui_draw_text(clock_text, tray_x + 8, dy + (dh - 12) / 2, COLOR_TEXT_MAIN, graphics_rgb(35, 35, 35), 12.0f);
+    int clock_font_size = 20;
+    int clock_text_y = tray_y + (tray_h - clock_font_size) / 2;  /* K-G ortalama: tray kutusuna gore, sabit 12 degil gercek font boyutuna gore */
+    ui_draw_text(clock_text, tray_x + 8, clock_text_y, COLOR_TEXT_MAIN, graphics_rgb(35, 35, 35), 20.0f);
 }
 
 static void draw_dock(int mouse_x, int mouse_y) {
-    /* DOCK: HER ZAMAN KOSULSUZ CIZ -- dirty-check / kare-onbellegi yok.
-     * Baslat Menusu ikonlarini nasil her seferinde gui_draw_png() ile
-     * ciziyorsa, dock da ayni sekilde calisiyor. gui_draw_png() kendi
-     * ICINDE PNG DECODE sonucunu (g_png_cache) onbelleklemeye devam
-     * ediyor -- yani hicbir PNG tekrar tekrar decode edilmiyor, sadece
-     * hazir piksellerden ucuz bir blit tekrarlaniyor. Onceki "tum dock
-     * bolgesini piksel piksel sakla" yontemi defalarca hover/pencere-
-     * kesisimi kose durumlarinda hayalet iz hatasina yol acti; bu yuzden
-     * tamamen kaldirildi. */
     dock_rebuild();
 
     int dx, dy, dw, dh;
@@ -1226,6 +1248,96 @@ static void bring_to_front(int z_idx) {
     z_order[window_count - 1] = id;
 }
 
+/* Bir pencereyi tam ekran / eski boyutuna geri alma arasinda gecis yapar.
+ * Hem baslik cubugundaki buyut/kucult butonu hem de sag-tik baglam menusu
+ * "Ekrani Kapla / Geri Yukle" ogesi bu FONKSIYONU cagirir -- tek yerden
+ * yonetilen, tekrarsiz mantik. */
+static void toggle_maximize_window(int win_id) {
+    if (win_id < 0 || win_id >= GUI_MAX_WINDOWS || !windows[win_id].open) return;
+    gui_window_t *win = &windows[win_id];
+
+    if (!g_win_extra[win_id].is_maximized) {
+        g_win_extra[win_id].saved_x = win->x;
+        g_win_extra[win_id].saved_y = win->y;
+        g_win_extra[win_id].saved_w = win->w;
+        g_win_extra[win_id].saved_h = win->h;
+
+        int reserved_bottom = (g_taskbar_position == GUI_TASKBAR_BOTTOM)
+            ? (GUI_DOCK_BAR_H + GUI_DOCK_MARGIN * 2) : 0;
+
+        win->x = 0;
+        win->y = gui_workspace_top();
+        win->w = (int)graphics_width();
+        win->h = (int)graphics_height() - gui_workspace_top() - reserved_bottom;
+        g_win_extra[win_id].is_maximized = true;
+    } else {
+        win->x = g_win_extra[win_id].saved_x;
+        win->y = g_win_extra[win_id].saved_y;
+        win->w = g_win_extra[win_id].saved_w;
+        win->h = g_win_extra[win_id].saved_h;
+        g_win_extra[win_id].is_maximized = false;
+    }
+}
+
+/* Pencereyi ekranin sol ya da sag yarisina yaslar (Windows "Snap" /
+ * macOS "Tile" tarzi). Onceki normal boyutu saved_x/y/w/h'e kaydeder ki
+ * pencere tekrar surukelenince eski boyutuna donebilsin. */
+static void apply_snap(int win_id, int snap_side) {
+    if (win_id < 0 || win_id >= GUI_MAX_WINDOWS || !windows[win_id].open) return;
+    gui_window_t *win = &windows[win_id];
+
+    if (!g_win_extra[win_id].is_snapped && !g_win_extra[win_id].is_maximized) {
+        g_win_extra[win_id].saved_x = win->x;
+        g_win_extra[win_id].saved_y = win->y;
+        g_win_extra[win_id].saved_w = win->w;
+        g_win_extra[win_id].saved_h = win->h;
+    }
+
+    int screen_w = (int)graphics_width();
+    int screen_h = (int)graphics_height();
+    int top = gui_workspace_top();
+    int reserved_bottom = (g_taskbar_position == GUI_TASKBAR_BOTTOM)
+        ? (GUI_DOCK_BAR_H + GUI_DOCK_MARGIN * 2) : 0;
+    int usable_h = screen_h - top - reserved_bottom;
+    int half_w = screen_w / 2;
+
+    win->y = top;
+    win->h = usable_h;
+    win->w = half_w;
+    win->x = (snap_side == GUI_SNAP_LEFT) ? 0 : (screen_w - half_w);
+
+    g_win_extra[win_id].is_maximized = false;
+    g_win_extra[win_id].is_snapped = true;
+}
+
+/* Snap ya da maximize durumundaki bir pencere tekrar surukelenmeye
+ * baslandiginda, once eski (normal) boyutuna dondurur -- standart masaustu
+ * isletim sistemi davranisi ("surukleyerek geri al"). Imlecin pencere
+ * icindeki oransal x konumunu korumaya calisir ki surukleme dogal hissettirsin. */
+static void unsnap_for_drag(int win_id, int mouse_x, int mouse_y) {
+    if (win_id < 0 || win_id >= GUI_MAX_WINDOWS) return;
+    if (!g_win_extra[win_id].is_snapped && !g_win_extra[win_id].is_maximized) return;
+
+    gui_window_t *win = &windows[win_id];
+    int old_w = win->w;
+    int rel_frac_num = mouse_x - win->x; /* imlecin eski genislik icindeki konumu */
+    if (rel_frac_num < 0) rel_frac_num = 0;
+    if (rel_frac_num > old_w) rel_frac_num = old_w;
+
+    win->x = g_win_extra[win_id].saved_x;
+    win->y = g_win_extra[win_id].saved_y;
+    win->w = g_win_extra[win_id].saved_w;
+    win->h = g_win_extra[win_id].saved_h;
+
+    g_win_extra[win_id].is_maximized = false;
+    g_win_extra[win_id].is_snapped = false;
+
+    /* Imlec, yeni (normal) genislikte de ayni oransal konumda kalsin. */
+    int new_rel_x = (old_w > 0) ? (rel_frac_num * win->w) / old_w : win->w / 2;
+    win->drag_off_x = new_rel_x;
+    win->drag_off_y = mouse_y - win->y;
+}
+
 void close_window(int idx) {
     if (idx < 0 || idx >= GUI_MAX_WINDOWS || !windows[idx].open) return;
     
@@ -1238,6 +1350,10 @@ void close_window(int idx) {
 
     g_win_extra[idx].is_minimized = false;
     g_win_extra[idx].is_maximized = false;
+    g_win_extra[idx].is_snapped = false;
+
+    windows[idx].resizing = false;
+    windows[idx].resize_edge = GUI_RESIZE_NONE;
 
     g_win_chrome[idx].init = false;
     g_win_chrome[idx].chrome_dirty = true;
@@ -1455,6 +1571,125 @@ int gui_draw_png(const char *asset_name, int dest_x, int dest_y) {
     return 0;
 }
 
+/* =========================================================================
+ * JPEG DECODE (libjpeg-turbo, SIMD kapali - native gcc + -msse/-msse2 ile
+ * derlendi, ayni PNG onbellek dizisini (g_png_cache) paylasir cunku ikisi
+ * de RGBA32 piksel formatinda cikti uretir).
+ * ========================================================================= */
+typedef struct {
+    struct jpeg_error_mgr pub;
+    jmp_buf setjmp_buffer;
+} kayaos_jpeg_error_mgr_t;
+
+static void kayaos_jpeg_error_exit(j_common_ptr cinfo) {
+    kayaos_jpeg_error_mgr_t *err = (kayaos_jpeg_error_mgr_t *)cinfo->err;
+    longjmp(err->setjmp_buffer, 1);
+}
+
+int gui_draw_jpg(const char *asset_name, int dest_x, int dest_y) {
+    if (!asset_name) return -1;
+
+    for (int i = 0; i < g_png_cache_count; i++) {
+        if (g_png_cache[i].valid && k_streq(g_png_cache[i].asset_name, asset_name)) {
+            gui_blit_rgba_fast(g_png_cache[i].pixels, g_png_cache[i].width, g_png_cache[i].height, dest_x, dest_y);
+            return 0;
+        }
+    }
+
+    const asset_t *asset = asset_find(asset_name);
+    if (!asset || !asset->data || asset->size == 0) {
+        return -1;
+    }
+
+    struct jpeg_decompress_struct cinfo;
+    kayaos_jpeg_error_mgr_t jerr;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = kayaos_jpeg_error_exit;
+
+    if (setjmp(jerr.setjmp_buffer)) {
+        jpeg_destroy_decompress(&cinfo);
+        return -2;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, (const unsigned char *)asset->data, (unsigned long)asset->size);
+
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return -3;
+    }
+
+    /* Gri tonlama dahil her zaman RGB'ye zorla, blit fonksiyonu RGBA bekliyor */
+    cinfo.out_color_space = JCS_RGB;
+
+    jpeg_start_decompress(&cinfo);
+
+    uint32_t width  = cinfo.output_width;
+    uint32_t height = cinfo.output_height;
+    int channels    = cinfo.output_components;
+
+    uint32_t *decoded_pixels = (uint32_t *)kmalloc((size_t)width * height * sizeof(uint32_t));
+    JSAMPROW row_buf = (JSAMPROW)kmalloc((size_t)width * (size_t)channels);
+
+    if (!decoded_pixels || !row_buf) {
+        if (decoded_pixels) kfree(decoded_pixels);
+        if (row_buf) kfree(row_buf);
+        jpeg_destroy_decompress(&cinfo);
+        return -4;
+    }
+
+    uint32_t y = 0;
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW rows[1] = { row_buf };
+        jpeg_read_scanlines(&cinfo, rows, 1);
+
+        for (uint32_t x = 0; x < width; x++) {
+            uint8_t r = row_buf[x * channels + 0];
+            uint8_t g = row_buf[x * channels + 1];
+            uint8_t b = row_buf[x * channels + 2];
+            decoded_pixels[y * width + x] = (0xFFu << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        }
+        y++;
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    kfree(row_buf);
+
+    if (g_png_cache_count < PNG_CACHE_MAX_ENTRIES) {
+        k_strlcpy(g_png_cache[g_png_cache_count].asset_name, asset_name, sizeof(g_png_cache[0].asset_name));
+        g_png_cache[g_png_cache_count].pixels = decoded_pixels;
+        g_png_cache[g_png_cache_count].width = width;
+        g_png_cache[g_png_cache_count].height = height;
+        g_png_cache[g_png_cache_count].valid = true;
+        g_png_cache_count++;
+
+        gui_blit_rgba_fast(decoded_pixels, width, height, dest_x, dest_y);
+    } else {
+        gui_blit_rgba_fast(decoded_pixels, width, height, dest_x, dest_y);
+        kfree(decoded_pixels);
+    }
+
+    return 0;
+}
+
+/* Uzantiya gore otomatik yonlendirme: .jpg/.jpeg -> gui_draw_jpg,
+ * digerleri (.png varsayilan) -> gui_draw_png. kbrowser.c gibi genel
+ * amacli tuketicilerin tek fonksiyon cagirmasi icin. */
+int gui_draw_image(const char *asset_name, int dest_x, int dest_y) {
+    if (!asset_name) return -1;
+    size_t len = k_strlen(asset_name);
+
+    if (len > 4 && (k_streq(asset_name + len - 4, ".jpg"))) {
+        return gui_draw_jpg(asset_name, dest_x, dest_y);
+    }
+    if (len > 5 && (k_streq(asset_name + len - 5, ".jpeg"))) {
+        return gui_draw_jpg(asset_name, dest_x, dest_y);
+    }
+    return gui_draw_png(asset_name, dest_x, dest_y);
+}
+
 static void draw_debug_font_status(void) {
     if (!graphics_available()) return;
 
@@ -1515,21 +1750,21 @@ static int scan_desktop_apps(start_menu_item_t *out, int max_items) {
     }
 
     if (count < max_items) {
-        k_strlcpy(out[count].display_name, "Tarayici", sizeof(out[count].display_name));
+        k_strlcpy(out[count].display_name, "Tarayıcı", sizeof(out[count].display_name));
         k_strlcpy(out[count].full_path, "builtin:browser", sizeof(out[count].full_path));
         out[count].icon = asset_find("browser.png");
         count++;
     }
 
     if (count < max_items) {
-        k_strlcpy(out[count].display_name, "Gorev Yöneticisi", sizeof(out[count].display_name));
+        k_strlcpy(out[count].display_name, "Görev Yöneticisi", sizeof(out[count].display_name));
         k_strlcpy(out[count].full_path, "builtin:taskmanager", sizeof(out[count].full_path));
         out[count].icon = asset_find("taskmanager.png");
         count++;
     }
 
     if (count < max_items) {
-        k_strlcpy(out[count].display_name, "Dosya Yoneticisi", sizeof(out[count].display_name));
+        k_strlcpy(out[count].display_name, "Dosya Yöneticisi", sizeof(out[count].display_name));
         k_strlcpy(out[count].full_path, "builtin:filemanager", sizeof(out[count].full_path));
         out[count].icon = asset_find("filemng.png");
         count++;
@@ -1543,13 +1778,6 @@ static int scan_desktop_apps(start_menu_item_t *out, int max_items) {
     }
 
     if (count < max_items) {
-        k_strlcpy(out[count].display_name, "Designer UI", sizeof(out[count].display_name));
-        k_strlcpy(out[count].full_path, "builtin:designer-ui", sizeof(out[count].full_path));
-        out[count].icon = asset_find("designer.bmp");
-        count++;
-    }
-
-    if (count < max_items) {
         k_strlcpy(out[count].display_name, "Ayarlar", sizeof(out[count].display_name));
         k_strlcpy(out[count].full_path, "builtin:settings", sizeof(out[count].full_path));
         
@@ -1558,6 +1786,13 @@ static int scan_desktop_apps(start_menu_item_t *out, int max_items) {
             icon = asset_find("test.bmp");
         }
         out[count].icon = icon;
+        count++;
+    }
+	
+	 if (count < max_items) {
+        k_strlcpy(out[count].display_name, "Sistem Bilgisi", sizeof(out[count].display_name));
+        k_strlcpy(out[count].full_path, "builtin:sysinfo", sizeof(out[count].full_path));
+        out[count].icon = asset_find("sysinfo.png");
         count++;
     }
 
@@ -1621,6 +1856,7 @@ static void get_startmenu_icon_ref(int idx, char *out_png, size_t out_png_sz, co
     if (k_streq(fp, "builtin:notepad"))       { k_strlcpy(out_png, "notepadbig.png", out_png_sz); return; }
     if (k_streq(fp, "builtin:settings"))      { k_strlcpy(out_png, "settingsbig.png", out_png_sz); return; }
     if (k_streq(fp, "builtin:taskmanager"))   { k_strlcpy(out_png, "taskmanagerbig.png", out_png_sz); return; }
+	if (k_streq(fp, "builtin:sysinfo"))   { k_strlcpy(out_png, "sysinfobig.png", out_png_sz); return; }
 
     *out_bmp = g_start_menu_cache[idx].icon;
 }
@@ -1689,7 +1925,7 @@ static void render_start_menu_content(int menu_x, int menu_y, int menu_h, int co
             fill_rounded_rect_alpha(icon_x, icon_y, GUI_LP_ICON_SIZE, GUI_LP_ICON_SIZE, 14,
                 g_power_submenu_open ? COLOR_ACCENT_RED : graphics_rgb(45, 45, 45), 255);
             gui_draw_png("shutdown.png", icon_x + 8, icon_y + 8);
-            label = "Guc";
+            label = "Güç";
         } else {
             char icon_png[32];
             const asset_t *icon_bmp;
@@ -1705,7 +1941,9 @@ static void render_start_menu_content(int menu_x, int menu_y, int menu_h, int co
             label = g_start_menu_cache[i].display_name;
         }
 
-        int label_len = (int)k_strlen(label);
+        int label_len = 0;
+        for (const char *lp = label; *lp; lp++)
+            if (((unsigned char)*lp & 0xC0) != 0x80) label_len++;
         int text_x = cx + (GUI_LP_CELL_W - label_len * 6) / 2;
         if (text_x < cx + 2) text_x = cx + 2;
         int text_y = icon_y + GUI_LP_ICON_SIZE + 8;
@@ -1882,7 +2120,7 @@ static void draw_traffic_lights(int x, int y, int mouse_x, int mouse_y, bool foc
 }
 
 static void draw_window_shadow(int x, int y, int w, int h) {
-    (void)x; (void)y; (void)w; (void)h;
+    graphics_draw_shadow(x, y, w, h, 10, 10, 6, 140);
 }
 
 void gui_draw_button(gui_widget_t *btn, int win_x, int win_y) {
@@ -1934,6 +2172,7 @@ void gui_draw_textbox(gui_widget_t *tb, int win_x, int win_y) {
     }
 }
 
+
 static void draw_windows(int mouse_x, int mouse_y) {
     int screen_w = (int)graphics_width();
     int screen_h = (int)graphics_height();
@@ -1969,6 +2208,12 @@ static void draw_windows(int mouse_x, int mouse_y) {
         int cur_w = win->w;
         int cur_h = win->h;
 
+        /* alpha == 255 -> tam opak (animasyon yok ya da tamamlandi).
+         * Animasyon sirasinda kutu-morph'un kabalığını gizlemek icin
+         * fade in/out uygulanir (macOS "genie" hissi -- pencere kucukken
+         * yari saydam, buyudukce/acildikca opaklasir). */
+        uint8_t win_alpha = 255;
+
         if (extra->animating) {
             int eased_p = apply_ease_out(extra->anim_progress);
 
@@ -1982,52 +2227,148 @@ static void draw_windows(int mouse_x, int mouse_y) {
                 cur_y = start_y + ((win->y - start_y) * eased_p) / 100;
                 cur_w = start_w + ((win->w - start_w) * eased_p) / 100;
                 cur_h = start_h + ((win->h - start_h) * eased_p) / 100;
+                win_alpha = (uint8_t)((eased_p * 255) / 100);
             } else {
                 cur_x = win->x + ((start_x - win->x) * eased_p) / 100;
                 cur_y = win->y + ((start_y - win->y) * eased_p) / 100;
                 cur_w = win->w + ((start_w - win->w) * eased_p) / 100;
                 cur_h = win->h + ((start_h - win->h) * eased_p) / 100;
+                win_alpha = (uint8_t)(255 - ((eased_p * 255) / 100));
             }
 
             if (cur_w < 30) cur_w = 30;
             if (cur_h < GUI_TITLEBAR_HEIGHT + 4) cur_h = GUI_TITLEBAR_HEIGHT + 4;
+            if (win_alpha < 40) win_alpha = 40; /* tamamen gorunmez olmasin, "cizgi" hissi versin */
         }
 
-        /* Gölgelendirme ve Kenarlık */
+        /* Kucuk kutuda sabit 10px radius orantisiz/blob gibi durur --
+         * kutunun kucuk kenarina gore oranti ile kucultuyoruz. */
+        int win_radius = 10;
+        {
+            int min_dim = (cur_w < cur_h) ? cur_w : cur_h;
+            if (min_dim < 90) {
+                win_radius = (min_dim * 10) / 90;
+                if (win_radius < 2) win_radius = 2;
+            }
+        }
+
+        /* Kutu yeterince buyumeden (trafik isiklari/baslik metni tasip
+         * havada asili kalmasin diye) detay ciziminin esigi. */
+        bool show_chrome_details = (cur_w >= 90 && cur_h >= GUI_TITLEBAR_HEIGHT + 20);
+
+        /* Gölgelendirme ve Kenarlık (ucuz -- her karede canli cizilir,
+         * onbellege alinmiyor) */
         draw_window_shadow(cur_x, cur_y, cur_w, cur_h);
 
         uint32_t win_border_color = focused ? COLOR_BORDER_SUBTLE : graphics_rgb(45, 45, 45);
-        graphics_draw_rounded_rect(cur_x, cur_y, cur_w, cur_h, 10, win_border_color);
+        if (win_alpha >= 250) {
+            graphics_draw_rounded_rect(cur_x, cur_y, cur_w, cur_h, win_radius, win_border_color);
+        } else {
+            fill_rounded_rect_alpha(cur_x, cur_y, cur_w, cur_h, win_radius, win_border_color, win_alpha);
+        }
 
         /* -------------------------------------------------------------------------
-         * BAŞLIK ÇUBUĞU (TITLEBAR) DOĞRUDAN ÇİZİMİ
-         * ------------------------------------------------------------------------- */
+         * BAŞLIK ÇUBUĞU (TITLEBAR) -- ONBELLEKLI CIZIM
+         * -------------------------------------------------------------------------
+         * Pencere durgunken (animasyon/surukleme/resize yok) baslik cubugu
+         * seridi (dolgu + trafik isiklari + baslik metni) degismez --
+         * FreeType metin render'i ve 3 ikon blit'i her karede tekrarlamak
+         * gereksiz. Sadece: konum/boyut/odak degisti, fare baslik
+         * cubugunun ustunde (hover state), ya da disaridan invalidate
+         * edildiyse yeniden ciziyoruz; aksi halde onceki karenin
+         * pikselerini dogrudan kopyaliyoruz. Icerik alani (draw_cb) bu
+         * onbellegin DISINDA, her zaman canli cizilir -- oyun/imlec gibi
+         * dinamik uygulamalar asla donmus gorunmez. */
         uint32_t title_bg = focused ? COLOR_WIN_TITLE_ACT : COLOR_WIN_TITLE_INA;
-        fill_rounded_rect_alpha(cur_x + 1, cur_y + 1, cur_w - 2, GUI_TITLEBAR_HEIGHT, 8, title_bg, 255);
+        int titlebar_h = GUI_TITLEBAR_HEIGHT;
+        if (titlebar_h > cur_h - 2) titlebar_h = cur_h - 2;
 
-       
-        /* Trafik Işıkları */
-        draw_traffic_lights(cur_x, cur_y, mouse_x, mouse_y, focused);
+        bool mouse_in_titlebar = (mouse_x >= cur_x && mouse_x < cur_x + cur_w &&
+                                   mouse_y >= cur_y && mouse_y < cur_y + titlebar_h + 4);
 
-        /* Başlık Metni */
-        if (cur_w > 90) {
-            ui_draw_text_bold(win->title, cur_x + 70, cur_y + 6,
-                focused ? COLOR_TEXT_MAIN : COLOR_TEXT_MUTED,
-                title_bg, 13.0f);
+        bool can_cache_chrome = !extra->animating && !win->dragging && !win->resizing && win_alpha >= 250;
+
+        win_chrome_cache_t *cc = &g_win_chrome[win_id];
+
+        bool need_live_chrome = !can_cache_chrome || mouse_in_titlebar || !cc->init ||
+                                 cc->chrome_dirty ||
+                                 cc->last_x != cur_x || cc->last_y != cur_y ||
+                                 cc->last_w != cur_w || cc->last_h != cur_h ||
+                                 cc->last_focused != focused;
+
+        int clamp_x = (cur_x < 0) ? 0 : cur_x;
+        int clamp_w = cur_w - (clamp_x - cur_x);
+        if (clamp_x + clamp_w > screen_w) clamp_w = screen_w - clamp_x;
+
+        if (need_live_chrome) {
+            if (titlebar_h > 0) {
+                fill_rounded_rect_alpha(cur_x + 1, cur_y + 1, cur_w - 2, titlebar_h,
+                    win_radius > 8 ? 8 : win_radius, title_bg, win_alpha);
+            }
+
+            if (show_chrome_details) {
+                draw_traffic_lights(cur_x, cur_y, mouse_x, mouse_y, focused);
+
+                if (cur_w > 90) {
+                    ui_draw_text_bold(win->title, cur_x + 70, cur_y + 6,
+                        focused ? COLOR_TEXT_MAIN : COLOR_TEXT_MUTED,
+                        title_bg, 13.0f);
+                }
+            }
+
+            if (can_cache_chrome && clamp_w > 0) {
+                uint32_t *backbuffer_w = graphics_get_backbuffer();
+                ensure_chrome_buffer(cc, screen_w);
+                if (backbuffer_w != NULL && cc->buf != NULL) {
+                    for (int y = 0; y < GUI_CHROME_BUF_H; y++) {
+                        int py = cur_y + y;
+                        if (py < 0 || py >= screen_h) continue;
+                        k_memcpy(&cc->buf[y * cc->buf_w + clamp_x],
+                                 &backbuffer_w[py * screen_w + clamp_x],
+                                 (size_t)clamp_w * sizeof(uint32_t));
+                    }
+                }
+                cc->last_x = cur_x;
+                cc->last_y = cur_y;
+                cc->last_w = cur_w;
+                cc->last_h = cur_h;
+                cc->last_focused = focused;
+                cc->init = true;
+                cc->chrome_dirty = false;
+            } else {
+                /* Onbelleklenemeyen durum (animasyon/surukleme/resize) --
+                 * bir sonraki durgun karede sifirdan doldurulsun diye
+                 * onbellegi gecersiz isaretle. */
+                cc->init = false;
+            }
+        } else if (clamp_w > 0) {
+            uint32_t *backbuffer_r = graphics_get_backbuffer();
+            if (backbuffer_r != NULL && cc->buf != NULL) {
+                for (int y = 0; y < GUI_CHROME_BUF_H; y++) {
+                    int py = cur_y + y;
+                    if (py < 0 || py >= screen_h) continue;
+                    k_memcpy(&backbuffer_r[py * screen_w + clamp_x],
+                             &cc->buf[y * cc->buf_w + clamp_x],
+                             (size_t)clamp_w * sizeof(uint32_t));
+                }
+            }
         }
 
         /* -------------------------------------------------------------------------
          * İÇERİK ALANI (CLIP & DRAW)
          * ------------------------------------------------------------------------- */
-        int content_y = cur_y + GUI_TITLEBAR_HEIGHT + 1;
-        int content_h = cur_h - GUI_TITLEBAR_HEIGHT - 2;
+        int content_y = cur_y + titlebar_h + 1;
+        int content_h = cur_h - titlebar_h - 2;
         if (content_h > 0) {
             int content_x = cur_x + 1;
             int content_w = cur_w - 2;
             graphics_set_clip(content_x, content_y, content_w, content_h);
             graphics_fill_rect(content_x, content_y, content_w, content_h, COLOR_WIN_BG);
 
-            if (win->is_app && win->draw_cb != NULL) {
+            /* Animasyon sirasinda uygulama icerigini CIZME -- kucuk/sikismis
+             * kutuda cogu draw_cb bozuk/okunmaz gorunur. Sadece animasyon
+             * tamamlandiktan sonra (kutu tam boyutundayken) goster. */
+            if (!extra->animating && win->is_app && win->draw_cb != NULL) {
                 win->draw_cb(win, content_x, content_y, content_w, content_h);
             }
 
@@ -2055,7 +2396,9 @@ void draw_cursor(int x, int y, bool pressed) {
     int draw_y = pressed ? (y + 1) : y;
 
     if (g_cached_cursor_asset != NULL) {
-        bmp_draw(g_cached_cursor_asset->data, g_cached_cursor_asset->size, draw_x, draw_y, true);
+        /* cursorwhite.png bir PNG, bmp_draw yerine gui_draw_image kullan
+         * (uzantiya gore otomatik PNG/JPEG decode + RGBA cache). */
+        gui_draw_image(g_current_cursor, draw_x, draw_y);
     }
 }
 
@@ -2095,10 +2438,13 @@ void gui_init(void) {
         windows[i].dragging = false;
         windows[i].is_app = false;
         windows[i].draw_cb = NULL;
+        windows[i].resizing = false;
+        windows[i].resize_edge = GUI_RESIZE_NONE;
         z_order[i] = -1;
 
         g_win_extra[i].is_minimized = false;
         g_win_extra[i].is_maximized = false;
+        g_win_extra[i].is_snapped = false;
         g_win_extra[i].saved_x = 0;
         g_win_extra[i].saved_y = 0;
         g_win_extra[i].saved_w = 0;
@@ -2127,6 +2473,8 @@ void gui_init(void) {
     const asset_t* font_asset = asset_find("a.ttf"); 
     kserial_write("[FT] asset_find(\"a.ttf\"): ");
     kserial_write(font_asset != NULL ? "BULUNDU, boyut=" : "BULUNAMADI (NULL)\n");
+	kserial_write("[HB] hb_version_string(): ");
+	kserial_write(hb_version_string());
     if (font_asset != NULL) {
         kserial_write_dec((uint32_t)font_asset->size);
         kserial_write(" byte\n");
@@ -2177,6 +2525,225 @@ void gui_init(void) {
 /* =========================================================================
  * GÜNCELLENMİŞ MOUSE EVENT VE MOUSE CLICK YÖNETİMİ
  * ========================================================================= */
+/* =========================================================================
+ * SAĞ TIK BAĞLAM MENÜSÜ (GENEL ALTYAPI)
+ * ========================================================================= */
+#define GUI_CTX_MENU_MAX_ITEMS 6
+#define GUI_CTX_ITEM_H         24
+#define GUI_CTX_MENU_W         180
+
+typedef void (*gui_ctx_action_t)(int context_id);
+
+typedef struct {
+    char label[32];
+    gui_ctx_action_t action;
+    bool is_separator;
+    bool enabled;
+} gui_ctx_item_t;
+
+typedef struct {
+    bool open;
+    int x, y;
+    int item_count;
+    gui_ctx_item_t items[GUI_CTX_MENU_MAX_ITEMS];
+    int context_id;
+} gui_ctx_menu_t;
+
+static gui_ctx_menu_t g_ctx_menu = {0};
+
+static bool g_mouse_right_down = false;
+static bool last_mouse_right_down = false;
+
+/* kernel.c'nin ana donguden cagirdigi tek yeni giris noktasi -- mevcut
+ * gui_update() imzasi degismiyor, sag tik durumu bu ayri setter ile
+ * ayrica besleniyor (gui_update()'ten hemen once cagrilmali). */
+void gui_set_right_click(bool right_down) {
+    g_mouse_right_down = right_down;
+}
+
+static void ctx_menu_close(void) {
+    g_ctx_menu.open = false;
+}
+
+static void ctx_menu_open_at(int x, int y, int context_id) {
+    g_ctx_menu.open = true;
+    g_ctx_menu.item_count = 0;
+    g_ctx_menu.context_id = context_id;
+
+    int screen_w = (int)graphics_width();
+    if (x + GUI_CTX_MENU_W > screen_w) x = screen_w - GUI_CTX_MENU_W - 4;
+    if (x < 4) x = 4;
+    g_ctx_menu.x = x;
+    g_ctx_menu.y = y;
+}
+
+static void ctx_menu_add_item(const char *label, gui_ctx_action_t action, bool enabled) {
+    if (g_ctx_menu.item_count >= GUI_CTX_MENU_MAX_ITEMS) return;
+    gui_ctx_item_t *item = &g_ctx_menu.items[g_ctx_menu.item_count++];
+    k_strlcpy(item->label, label, sizeof(item->label));
+    item->action = action;
+    item->is_separator = false;
+    item->enabled = enabled;
+}
+
+static void ctx_menu_add_separator(void) {
+    if (g_ctx_menu.item_count >= GUI_CTX_MENU_MAX_ITEMS) return;
+    gui_ctx_item_t *item = &g_ctx_menu.items[g_ctx_menu.item_count++];
+    item->label[0] = '\0';
+    item->action = NULL;
+    item->is_separator = true;
+    item->enabled = false;
+}
+
+static int ctx_menu_height(void) {
+    return g_ctx_menu.item_count * GUI_CTX_ITEM_H + 8;
+}
+
+static int ctx_menu_clamped_y(void) {
+    int menu_h = ctx_menu_height();
+    int screen_h = (int)graphics_height();
+    int y = g_ctx_menu.y;
+    if (y + menu_h > screen_h) y = screen_h - menu_h - 4;
+    if (y < 4) y = 4;
+    return y;
+}
+
+static void ctx_menu_draw(int mouse_x, int mouse_y) {
+    if (!g_ctx_menu.open) return;
+
+    int menu_h = ctx_menu_height();
+    int x = g_ctx_menu.x;
+    int y = ctx_menu_clamped_y();
+
+    fill_rounded_rect_alpha(x, y, GUI_CTX_MENU_W, menu_h, 8, graphics_rgb(35, 35, 35), 245);
+    graphics_draw_rounded_rect(x, y, GUI_CTX_MENU_W, menu_h, 8, COLOR_BORDER_SUBTLE);
+
+    for (int i = 0; i < g_ctx_menu.item_count; i++) {
+        gui_ctx_item_t *item = &g_ctx_menu.items[i];
+        int item_y = y + 4 + i * GUI_CTX_ITEM_H;
+
+        if (item->is_separator) {
+            graphics_fill_rect(x + 8, item_y + GUI_CTX_ITEM_H / 2, GUI_CTX_MENU_W - 16, 1, COLOR_BORDER_SUBTLE);
+            continue;
+        }
+
+        bool hover = item->enabled && (mouse_x >= x && mouse_x < x + GUI_CTX_MENU_W &&
+                                        mouse_y >= item_y && mouse_y < item_y + GUI_CTX_ITEM_H);
+        if (hover) {
+            fill_rounded_rect_alpha(x + 3, item_y, GUI_CTX_MENU_W - 6, GUI_CTX_ITEM_H, 5, COLOR_HOVER_BG, 255);
+        }
+
+        ui_draw_text(item->label, x + 12, item_y + 5,
+            item->enabled ? COLOR_TEXT_MAIN : COLOR_TEXT_MUTED,
+            graphics_rgb(35, 35, 35), 12.0f);
+    }
+}
+
+/* Sag-tik menusu acikken gelen bir SOL tiklamayi isler (oge secme ya da
+ * disina tiklayip kapatma). Menu acikken TUM sol tiklamalar bunun
+ * ustunden gecer -- baska hicbir sisteme sizmaz. */
+static bool ctx_menu_handle_click(int mouse_x, int mouse_y) {
+    if (!g_ctx_menu.open) return false;
+
+    int menu_h = ctx_menu_height();
+    int x = g_ctx_menu.x;
+    int y = ctx_menu_clamped_y();
+
+    if (mouse_x >= x && mouse_x < x + GUI_CTX_MENU_W &&
+        mouse_y >= y && mouse_y < y + menu_h) {
+        int rel_y = mouse_y - (y + 4);
+        int idx = rel_y / GUI_CTX_ITEM_H;
+        if (idx >= 0 && idx < g_ctx_menu.item_count) {
+            gui_ctx_item_t *item = &g_ctx_menu.items[idx];
+            if (!item->is_separator && item->enabled && item->action) {
+                item->action(g_ctx_menu.context_id);
+            }
+        }
+    }
+
+    ctx_menu_close();
+    return true;
+}
+
+/* ---- Baglam menusu eylemleri -- mevcut fonksiyonlari cagiran ince sarmalayicilar ---- */
+static void ctx_action_close_window(int win_id) {
+    close_window(win_id);
+}
+static void ctx_action_minimize_window(int win_id) {
+    if (win_id < 0 || win_id >= GUI_MAX_WINDOWS) return;
+    g_win_extra[win_id].is_minimized = true;
+}
+static void ctx_action_toggle_maximize(int win_id) {
+    toggle_maximize_window(win_id);
+}
+static void ctx_action_dock_open(int slot_idx) {
+    dock_activate_slot(slot_idx);
+}
+static void ctx_action_dock_unpin(int slot_idx) {
+    /* dock_rebuild() pinli sloti HER ZAMAN slot_idx = pin_idx + 1 olacak
+     * sekilde diziyor (slot 0 = baslatici, ardindan pinler sirayla) --
+     * bu sabit iliski sayesinde ayri bir pin_idx context'i tasimaya
+     * gerek kalmiyor. */
+    int pin_idx = slot_idx - 1;
+    dock_remove_pin_at(pin_idx);
+}
+static void ctx_action_dock_close_window(int slot_idx) {
+    if (slot_idx < 0 || slot_idx >= g_dock_slot_count) return;
+    close_window(g_dock_slots[slot_idx].win_id);
+}
+static void ctx_action_open_settings(int unused) {
+    (void)unused;
+    settings_open();
+}
+static void ctx_action_open_taskmgr(int unused) {
+    (void)unused;
+    taskmgr_open();
+}
+static void ctx_action_refresh_desktop(int unused) {
+    (void)unused;
+    gui_invalidate_wallpaper();
+    gui_invalidate_dock();
+    gui_invalidate_start_menu();
+}
+
+/* ---- Uc tetikleyici konum icin menu icerigini olusturan fonksiyonlar ---- */
+static void build_window_ctx_menu(int win_id, int mouse_x, int mouse_y) {
+    if (win_id < 0 || win_id >= GUI_MAX_WINDOWS || !windows[win_id].open) return;
+    ctx_menu_open_at(mouse_x, mouse_y, win_id);
+    ctx_menu_add_item("Kapat", ctx_action_close_window, true);
+    ctx_menu_add_item("Simge Durumuna Küçült", ctx_action_minimize_window, true);
+    ctx_menu_add_item(g_win_extra[win_id].is_maximized ? "Geri Yükle" : "Ekranı Kapla",
+                       ctx_action_toggle_maximize, true);
+}
+
+static void build_dock_ctx_menu(int slot_idx, int mouse_x, int mouse_y) {
+    if (slot_idx < 0 || slot_idx >= g_dock_slot_count) return;
+    dock_slot_t *slot = &g_dock_slots[slot_idx];
+    if (slot->is_launcher) return; /* Baslat ikonunda menu yok */
+
+    if (slot->pin_idx >= 0) {
+        /* Sabitlenmis bir uygulama */
+        ctx_menu_open_at(mouse_x, mouse_y, slot_idx);
+        ctx_menu_add_item("Aç", ctx_action_dock_open, true);
+        ctx_menu_add_separator();
+        ctx_menu_add_item("Dock'tan Kaldır", ctx_action_dock_unpin, true);
+    } else if (slot->win_id >= 0) {
+        /* Acik ama sabitlenmemis bir pencere -- pin secenegi YOK (ref
+         * bilgisi tutulmuyor, bkz. dock_slot_t) -- sadece ac/kapat. */
+        ctx_menu_open_at(mouse_x, mouse_y, slot_idx);
+        ctx_menu_add_item("Aç", ctx_action_dock_open, true);
+        ctx_menu_add_item("Kapat", ctx_action_dock_close_window, true);
+    }
+}
+
+static void build_desktop_ctx_menu(int mouse_x, int mouse_y) {
+    ctx_menu_open_at(mouse_x, mouse_y, 0);
+    ctx_menu_add_item("Ayarlar", ctx_action_open_settings, true);
+    ctx_menu_add_item("Görev Yöneticisi", ctx_action_open_taskmgr, true);
+    ctx_menu_add_separator();
+    ctx_menu_add_item("Yenile", ctx_action_refresh_desktop, true);
+}
+
 void gui_update(int mouse_x, int mouse_y, bool mouse_clicked) {
     frame_counter++;
 
@@ -2185,6 +2752,63 @@ void gui_update(int mouse_x, int mouse_y, bool mouse_clicked) {
     g_mouse_down = mouse_clicked;
 
     bool click_just_pressed = mouse_clicked && !last_mouse_down;
+    bool right_click_just_pressed = g_mouse_right_down && !last_mouse_right_down;
+    last_mouse_right_down = g_mouse_right_down; /* fonksiyonun HER cikis yolundan
+        once tek seferde guncelleniyor -- asagidaki cok sayida return noktasinin
+        hicbirinde ayrica set etmeye gerek yok, tutarlilik garanti */
+
+    /* ---- Baglam menusu: acikken TUM sol tiklamalar oncelikli olarak buraya gelir ---- */
+    if (g_ctx_menu.open && click_just_pressed) {
+        ctx_menu_handle_click(mouse_x, mouse_y);
+        last_mouse_down = mouse_clicked;
+        return;
+    }
+    /* Menu acikken baska bir yere sag tiklanirsa da once kapat (yeni menu
+     * asagida zaten acilacak, cift-acik durumu engellenir). */
+    if (g_ctx_menu.open && right_click_just_pressed) {
+        ctx_menu_close();
+    }
+
+    /* ---- Sag tik: baglam menusu tetikleme (oncelik: dock > pencere > masaustu) ---- */
+    if (right_click_just_pressed && g_drag_source == DRAG_NONE && !g_start_menu_open) {
+        int dock_slot = dock_hit_test(mouse_x, mouse_y);
+        if (dock_slot > 0) { /* 0 = baslatici, orada menu yok */
+            build_dock_ctx_menu(dock_slot, mouse_x, mouse_y);
+            last_mouse_down = mouse_clicked;
+            return;
+        }
+
+        bool hit_window = false;
+        for (int i = window_count - 1; i >= 0; i--) {
+            int win_id = z_order[i];
+            gui_window_t *rw = &windows[win_id];
+            if (g_win_extra[win_id].is_minimized) continue;
+
+            if (mouse_x >= rw->x && mouse_x < rw->x + rw->w &&
+                mouse_y >= rw->y && mouse_y < rw->y + rw->h) {
+                /* Sadece baslik cubugunda sag-tik menusu acalim (icerik
+                 * alaninda sag-tik ileride uygulamaya ozel menulere
+                 * ayrilabilir, simdilik oraya dokunmuyoruz). */
+                if (mouse_y < rw->y + GUI_TITLEBAR_HEIGHT) {
+                    bring_to_front(i);
+                    build_window_ctx_menu(win_id, mouse_x, mouse_y);
+                    hit_window = true;
+                }
+                break; /* en ustteki pencereye carptik, altina bakmaya gerek yok */
+            }
+        }
+
+        if (hit_window) {
+            last_mouse_down = mouse_clicked;
+            return;
+        }
+
+        if (!dock_point_in_bounds(mouse_x, mouse_y)) {
+            build_desktop_ctx_menu(mouse_x, mouse_y);
+            last_mouse_down = mouse_clicked;
+            return;
+        }
+    }
 
     /* ---- Surukle-birak durum makinesi (Baslat Menusu <-> Dock) ---- */
     if (g_drag_source != DRAG_NONE) {
@@ -2247,8 +2871,80 @@ void gui_update(int mouse_x, int mouse_y, bool mouse_clicked) {
             windows[dragging_idx].y = clampi(windows[dragging_idx].y, gui_workspace_top(),
                 gui_workspace_drag_bottom_limit());
             if (g_start_menu_open) g_start_menu_dirty = true;
+
+            /* Ekran kenarina yaklasti mi? -- snap onizlemesi icin durumu guncelle */
+            int screen_w_drag = (int)graphics_width();
+            if (mouse_x <= GUI_SNAP_EDGE_THRESHOLD) {
+                g_snap_preview = GUI_SNAP_LEFT;
+            } else if (mouse_x >= screen_w_drag - GUI_SNAP_EDGE_THRESHOLD) {
+                g_snap_preview = GUI_SNAP_RIGHT;
+            } else {
+                g_snap_preview = GUI_SNAP_NONE;
+            }
         } else {
             windows[dragging_idx].dragging = false;
+
+            /* Birakma aninda kenara yaslanmis bir onizleme aktifse, pencereyi
+             * o yariya yasla. */
+            if (g_snap_preview != GUI_SNAP_NONE) {
+                apply_snap(dragging_idx, g_snap_preview);
+                g_snap_preview = GUI_SNAP_NONE;
+            }
+        }
+        last_mouse_down = mouse_clicked;
+        return;
+    }
+
+    /* ---- Serbest yeniden boyutlandirma -- surdurme (mouse basiliyken her karede) ---- */
+    int resizing_idx = -1;
+    for (int i = 0; i < window_count; i++) {
+        if (windows[z_order[i]].resizing) { resizing_idx = z_order[i]; break; }
+    }
+
+    if (resizing_idx != -1) {
+        gui_window_t *rw = &windows[resizing_idx];
+
+        if (mouse_clicked) {
+            int dx = mouse_x - rw->resize_start_mouse_x;
+            int dy = mouse_y - rw->resize_start_mouse_y;
+
+            int new_x = rw->resize_orig_x;
+            int new_w = rw->resize_orig_w;
+            int new_h = rw->resize_orig_h;
+
+            if (rw->resize_edge & GUI_RESIZE_RIGHT) {
+                new_w = rw->resize_orig_w + dx;
+            }
+            if (rw->resize_edge & GUI_RESIZE_LEFT) {
+                new_w = rw->resize_orig_w - dx;
+                new_x = rw->resize_orig_x + dx;
+            }
+            if (rw->resize_edge & GUI_RESIZE_BOTTOM) {
+                new_h = rw->resize_orig_h + dy;
+            }
+
+            if (new_w < GUI_RESIZE_MIN_W) {
+                if (rw->resize_edge & GUI_RESIZE_LEFT) {
+                    /* sol kenardan kucultuyorsak x'i asiri kaymasin diye sabitle */
+                    new_x = rw->resize_orig_x + (rw->resize_orig_w - GUI_RESIZE_MIN_W);
+                }
+                new_w = GUI_RESIZE_MIN_W;
+            }
+            if (new_h < GUI_RESIZE_MIN_H) {
+                new_h = GUI_RESIZE_MIN_H;
+            }
+
+            int screen_w_now = (int)graphics_width();
+            if (new_x < 0) new_x = 0;
+            if (new_x + new_w > screen_w_now) new_w = screen_w_now - new_x;
+
+            rw->x = new_x;
+            rw->w = new_w;
+            rw->h = new_h;
+
+            gui_invalidate_window(resizing_idx);
+        } else {
+            rw->resizing = false;
         }
         last_mouse_down = mouse_clicked;
         return;
@@ -2328,6 +3024,40 @@ void gui_update(int mouse_x, int mouse_y, bool mouse_clicked) {
             return;
         }
 
+        /* ---- Serbest yeniden boyutlandirma -- baslatma (kenara tiklandi mi?) ---- */
+        for (int i = window_count - 1; i >= 0; i--) {
+            int win_id = z_order[i];
+            gui_window_t *rw = &windows[win_id];
+
+            if (g_win_extra[win_id].is_minimized) continue;
+            if (g_win_extra[win_id].is_maximized) continue; /* maximize'liyken resize yok */
+
+            bool near_left   = (mouse_x >= rw->x - GUI_RESIZE_MARGIN && mouse_x <= rw->x + GUI_RESIZE_MARGIN);
+            bool near_right  = (mouse_x >= rw->x + rw->w - GUI_RESIZE_MARGIN && mouse_x <= rw->x + rw->w + GUI_RESIZE_MARGIN);
+            bool near_bottom = (mouse_y >= rw->y + rw->h - GUI_RESIZE_MARGIN && mouse_y <= rw->y + rw->h + GUI_RESIZE_MARGIN);
+            bool within_y    = (mouse_y >= rw->y && mouse_y <= rw->y + rw->h + GUI_RESIZE_MARGIN);
+            bool within_x    = (mouse_x >= rw->x - GUI_RESIZE_MARGIN && mouse_x <= rw->x + rw->w + GUI_RESIZE_MARGIN);
+
+            int edge = GUI_RESIZE_NONE;
+            if (near_bottom && within_x) edge |= GUI_RESIZE_BOTTOM;
+            if (near_left && within_y)   edge |= GUI_RESIZE_LEFT;
+            if (near_right && within_y)  edge |= GUI_RESIZE_RIGHT;
+
+            if (edge != GUI_RESIZE_NONE) {
+                bring_to_front(i);
+                rw->resizing = true;
+                rw->resize_edge = edge;
+                rw->resize_start_mouse_x = mouse_x;
+                rw->resize_start_mouse_y = mouse_y;
+                rw->resize_orig_x = rw->x;
+                rw->resize_orig_y = rw->y;
+                rw->resize_orig_w = rw->w;
+                rw->resize_orig_h = rw->h;
+                last_mouse_down = mouse_clicked;
+                return;
+            }
+        }
+
         for (int i = window_count - 1; i >= 0; i--) {
             int win_id = z_order[i];
             gui_window_t *win = &windows[win_id];
@@ -2359,33 +3089,18 @@ void gui_update(int mouse_x, int mouse_y, bool mouse_clicked) {
                     } else if (dx_min * dx_min + dy_min * dy_min <= 49) {
                         g_win_extra[win_id].is_minimized = true;
                     } else if (dx_max * dx_max + dy_max * dy_max <= 49) {
-                        if (!g_win_extra[win_id].is_maximized) {
-                            g_win_extra[win_id].saved_x = win->x;
-                            g_win_extra[win_id].saved_y = win->y;
-                            g_win_extra[win_id].saved_w = win->w;
-                            g_win_extra[win_id].saved_h = win->h;
-
-                            int reserved_bottom = (g_taskbar_position == GUI_TASKBAR_BOTTOM)
-                                ? (GUI_DOCK_BAR_H + GUI_DOCK_MARGIN * 2) : 0;
-
-                            win->x = 0;
-                            win->y = gui_workspace_top();
-                            win->w = (int)graphics_width();
-                            win->h = (int)graphics_height() - gui_workspace_top() - reserved_bottom;
-                            g_win_extra[win_id].is_maximized = true;
-                        } else {
-                            win->x = g_win_extra[win_id].saved_x;
-                            win->y = g_win_extra[win_id].saved_y;
-                            win->w = g_win_extra[win_id].saved_w;
-                            win->h = g_win_extra[win_id].saved_h;
-                            g_win_extra[win_id].is_maximized = false;
-                        }
+                        toggle_maximize_window(win_id);
                     } else {
-                        if (!g_win_extra[win_id].is_maximized) {
-                            win->dragging = true;
+                        /* Maximize/snap durumundaki bir pencere de artik
+                         * suruklenebilir -- once normal boyutuna doner
+                         * (standart "surukleyerek geri al" davranisi). */
+                        if (g_win_extra[win_id].is_maximized || g_win_extra[win_id].is_snapped) {
+                            unsnap_for_drag(win_id, mouse_x, mouse_y);
+                        } else {
                             win->drag_off_x = mouse_x - win->x;
                             win->drag_off_y = mouse_y - win->y;
                         }
+                        win->dragging = true;
                     }
                 } else {
                     int rel_x = mouse_x - win->x;
@@ -2449,10 +3164,13 @@ int opa_window_create(const char *title, int custom_w, int custom_h, gui_draw_cb
     windows[idx].dragging = false;
     windows[idx].is_app = true;
     windows[idx].draw_cb = draw_cb;
+    windows[idx].resizing = false;
+    windows[idx].resize_edge = GUI_RESIZE_NONE;
     set_title(&windows[idx], (title != 0) ? title : "OPA App");
 
     g_win_extra[idx].is_minimized = false;
     g_win_extra[idx].is_maximized = false;
+    g_win_extra[idx].is_snapped = false;
     g_win_extra[idx].animating = true;
     g_win_extra[idx].anim_progress = 20;
 
@@ -2466,6 +3184,22 @@ int opa_window_create(const char *title, int custom_w, int custom_h, gui_draw_cb
     return idx;
 }
 
+static void draw_snap_preview(void) {
+    if (g_snap_preview == GUI_SNAP_NONE) return;
+
+    int screen_w = (int)graphics_width();
+    int screen_h = (int)graphics_height();
+    int top = gui_workspace_top();
+    int reserved_bottom = (g_taskbar_position == GUI_TASKBAR_BOTTOM)
+        ? (GUI_DOCK_BAR_H + GUI_DOCK_MARGIN * 2) : 0;
+    int usable_h = screen_h - top - reserved_bottom;
+    int half_w = screen_w / 2;
+    int x = (g_snap_preview == GUI_SNAP_LEFT) ? 0 : (screen_w - half_w);
+
+    fill_rounded_rect_alpha(x + 6, top + 6, half_w - 12, usable_h - 12, 12, COLOR_ACCENT_BLUE, 70);
+    graphics_draw_rounded_rect(x + 6, top + 6, half_w - 12, usable_h - 12, 12, COLOR_ACCENT_GLOW);
+}
+
 void gui_draw(void) {
     if (!graphics_available()) {
         return;
@@ -2474,10 +3208,12 @@ void gui_draw(void) {
     draw_statusbar();
     draw_xbar();
     draw_windows(g_mouse_x, g_mouse_y);
+    draw_snap_preview();
     draw_dock(g_mouse_x, g_mouse_y);
     draw_start_menu(g_mouse_x, g_mouse_y);
     draw_notification();
     draw_drag_ghost();
+    ctx_menu_draw(g_mouse_x, g_mouse_y);
     draw_cursor(g_mouse_x, g_mouse_y, g_mouse_down);
     graphics_present();
 }

@@ -5,11 +5,14 @@
 #include "kernel/bmp.h"
 #include "src/kernel/net/socket.h"
 #include <png.h>
+#include "zlib.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 
 extern size_t k_strlcat(char *dest, const char *src, size_t size);
+extern int https_get_raw(const uint8_t ip_bytes[4], int port, const char *path,
+                          const char *host_header, uint8_t *out_buf, size_t out_buf_size);
 extern void *kmalloc(size_t size);
 extern void kfree(void *ptr);
 
@@ -47,6 +50,7 @@ typedef struct {
 
     char current_host[64];
     int  current_port;
+    bool current_is_https;
 
     char status[80];
     uint32_t status_color;
@@ -122,10 +126,14 @@ static int parse_uint_br(const char *s) {
 }
 
 static bool parse_address(const char *addr_in, uint8_t ip_out[4], char *host_out, size_t host_out_size,
-                           int *port_out, char *path_out, size_t path_out_size) {
+                           int *port_out, char *path_out, size_t path_out_size, bool *is_https_out) {
     const char *p = addr_in;
+    bool is_https = false;
 
-    if (k_strncmp(p, "http://", 7) == 0) {
+    if (k_strncmp(p, "https://", 8) == 0) {
+        p += 8;
+        is_https = true;
+    } else if (k_strncmp(p, "http://", 7) == 0) {
         p += 7;
     }
 
@@ -143,7 +151,7 @@ static bool parse_address(const char *addr_in, uint8_t ip_out[4], char *host_out
         if (k_resolve_hostname(host_buf, ip_out) != 0) return false;
     }
 
-    int port = 80;
+    int port = is_https ? 443 : 80;
     if (*p == ':') {
         p++;
         char port_buf[8];
@@ -159,6 +167,7 @@ static bool parse_address(const char *addr_in, uint8_t ip_out[4], char *host_out
     *port_out = port;
 
     k_strlcpy(path_out, (*p == '\0') ? "/" : p, path_out_size);
+    if (is_https_out) *is_https_out = is_https;
     return true;
 }
 
@@ -173,31 +182,35 @@ static void resolve_url(const char *href, char *out, size_t out_size) {
         return;
     }
     if (k_strncmp(href, "https://", 8) == 0) {
-        /* Bunu daha sonra cagiran taraf (redirect isleyici) TLS eksikligi
-         * icin ozel olarak yakalayabilsin diye oldugu gibi birakiyoruz. */
         k_strlcpy(out, href, out_size);
         return;
     }
     /* protokol-goreceli "//host/yol" -- "/" kontrolunden ONCE olmali,
      * yoksa asla tetiklenmez (eskiden boyle bir sira hatasi vardi). */
     if (href[0] == '/' && href[1] == '/') {
-        k_strlcpy(out, href + 2, out_size);
+        k_strlcpy(out, (g_browser.current_is_https ? "https://" : ""), out_size);
+        k_strlcat(out, href + 2, out_size);
         return;
     }
     if (href[0] == '/') {
-        k_strlcpy(out, g_browser.current_host, out_size);
-        if (g_browser.current_port != 80) {
-            char portbuf[8];
-            u32_to_str_br((uint32_t)g_browser.current_port, portbuf);
-            k_strlcat(out, ":", out_size);
-            k_strlcat(out, portbuf, out_size);
+        k_strlcpy(out, (g_browser.current_is_https ? "https://" : ""), out_size);
+        k_strlcat(out, g_browser.current_host, out_size);
+        {
+            int default_port = g_browser.current_is_https ? 443 : 80;
+            if (g_browser.current_port != default_port) {
+                char portbuf[8];
+                u32_to_str_br((uint32_t)g_browser.current_port, portbuf);
+                k_strlcat(out, ":", out_size);
+                k_strlcat(out, portbuf, out_size);
+            }
         }
         k_strlcat(out, href, out_size);
         return;
     }
     /* diger her sey: koke gore goreceli varsayilir */
-    k_strlcpy(out, g_browser.current_host, out_size);
-    if (g_browser.current_port != 80) {
+    k_strlcpy(out, (g_browser.current_is_https ? "https://" : ""), out_size);
+    k_strlcat(out, g_browser.current_host, out_size);
+    if (g_browser.current_port != (g_browser.current_is_https ? 443 : 80)) {
         char portbuf[8];
         u32_to_str_br((uint32_t)g_browser.current_port, portbuf);
         k_strlcat(out, ":", out_size);
@@ -538,7 +551,7 @@ static int http_get_raw(const uint8_t ip_bytes[4], int port, const char *path,
     k_strlcat(request, path, sizeof(request));
     k_strlcat(request, " HTTP/1.0\r\nHost: ", sizeof(request));
     k_strlcat(request, host_header, sizeof(request));
-    k_strlcat(request, "\r\nConnection: close\r\n\r\n", sizeof(request));
+    k_strlcat(request, "\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n", sizeof(request));
 
     k_send(sock, request, k_strlen(request), 0);
 
@@ -615,6 +628,61 @@ static bool http_find_header(const uint8_t *raw, int header_len, const char *nam
         while (i < header_len && (raw[i] == '\r' || raw[i] == '\n')) i++;
     }
     return false;
+}
+
+/* ===================== Gzip Icerik Cozumleme (Content-Encoding: gzip) ===================== */
+
+#define BR_GZIP_OUT_CAP (128 * 1024)
+
+/* Buyuk/kucuk harf duyarsiz "gzip" alt-dize kontrolu (basit, k_strstr yok). */
+static bool br_header_value_has_gzip(const char *val) {
+    size_t len = k_strlen(val);
+    for (size_t i = 0; i + 4 <= len; i++) {
+        char c0 = val[i], c1 = val[i+1], c2 = val[i+2], c3 = val[i+3];
+        if (c0 >= 'A' && c0 <= 'Z') c0 = (char)(c0 - 'A' + 'a');
+        if (c1 >= 'A' && c1 <= 'Z') c1 = (char)(c1 - 'A' + 'a');
+        if (c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 - 'A' + 'a');
+        if (c3 >= 'A' && c3 <= 'Z') c3 = (char)(c3 - 'A' + 'a');
+        if (c0 == 'g' && c1 == 'z' && c2 == 'i' && c3 == 'p') return true;
+    }
+    return false;
+}
+
+/* gzip/deflate ile sikistirilmis govdeyi acar. Basarili olursa yeni
+ * kmalloc'lanmis, null-sonlandirilmis bir buffer dondurur (caller kfree
+ * etmeli). Basarisiz olursa NULL doner (caller ham govdeyi kullanmaya
+ * devam edebilir). */
+static char *br_gzip_decompress(const uint8_t *src, int src_len) {
+    if (src_len <= 0) return NULL;
+
+    char *out = (char *)kmalloc(BR_GZIP_OUT_CAP);
+    if (!out) return NULL;
+
+    z_stream strm;
+    k_memset(&strm, 0, sizeof(strm));
+    strm.next_in = (Bytef *)src;
+    strm.avail_in = (uInt)src_len;
+    strm.next_out = (Bytef *)out;
+    strm.avail_out = (uInt)(BR_GZIP_OUT_CAP - 1);
+
+    /* windowBits = 15 + 32 -> zlib ve gzip basliklarini otomatik algila */
+    if (inflateInit2(&strm, 15 + 32) != Z_OK) {
+        kfree(out);
+        return NULL;
+    }
+
+    int ret = inflate(&strm, Z_FINISH);
+    size_t total_out = strm.total_out;
+    inflateEnd(&strm);
+
+    if (ret != Z_STREAM_END && ret != Z_OK) {
+        kfree(out);
+        return NULL;
+    }
+    if (total_out >= BR_GZIP_OUT_CAP) total_out = BR_GZIP_OUT_CAP - 1;
+
+    out[total_out] = '\0';
+    return out;
 }
 
 
@@ -748,11 +816,14 @@ static void fetch_one_image(int idx) {
     int port = 80;
     char host[64];
     char path[128];
+    bool is_https = false;
 
-    if (!parse_address(img->url, ip_bytes, host, sizeof(host), &port, path, sizeof(path))) return;
+    if (!parse_address(img->url, ip_bytes, host, sizeof(host), &port, path, sizeof(path), &is_https)) return;
 
     static uint8_t img_raw[BR_IMG_BUF_SIZE];
-    int total = http_get_raw(ip_bytes, port, path, host, img_raw, sizeof(img_raw));
+    int total = is_https
+        ? https_get_raw(ip_bytes, port, path, host, img_raw, sizeof(img_raw))
+        : http_get_raw(ip_bytes, port, path, host, img_raw, sizeof(img_raw));
     if (total <= 0) return;
 
     int body_len = 0;
@@ -800,16 +871,17 @@ static void fetch_favicon(void) {
         k_strlcat(url, "/favicon.ico", sizeof(url));
     }
 
-    if (k_strncmp(url, "https://", 8) == 0) return; /* TLS yok, atla */
-
     uint8_t ip_bytes[4];
     int port = 80;
     char host[64];
     char path[128];
-    if (!parse_address(url, ip_bytes, host, sizeof(host), &port, path, sizeof(path))) return;
+    bool is_https = false;
+    if (!parse_address(url, ip_bytes, host, sizeof(host), &port, path, sizeof(path), &is_https)) return;
 
     static uint8_t fav_raw[BR_IMG_BUF_SIZE];
-    int total = http_get_raw(ip_bytes, port, path, host, fav_raw, sizeof(fav_raw));
+    int total = is_https
+        ? https_get_raw(ip_bytes, port, path, host, fav_raw, sizeof(fav_raw))
+        : http_get_raw(ip_bytes, port, path, host, fav_raw, sizeof(fav_raw));
     if (total <= 0) return;
 
     int body_len = 0;
@@ -893,7 +965,8 @@ static void kbrowser_fetch(void) {
     k_memset(&g_browser.favicon, 0, sizeof(g_browser.favicon));
     g_browser.favicon_url[0] = '\0';
 
-    if (!parse_address(g_browser.addr_buf, ip_bytes, host, sizeof(host), &port, path, sizeof(path))) {
+    bool is_https = false;
+    if (!parse_address(g_browser.addr_buf, ip_bytes, host, sizeof(host), &port, path, sizeof(path), &is_https)) {
         g_browser.status_color = graphics_rgb(220, 80, 80);
         k_strlcpy(g_browser.status, "Adres cozumlenemedi (gecersiz adres ya da DNS basarisiz)", sizeof(g_browser.status));
         return;
@@ -901,8 +974,11 @@ static void kbrowser_fetch(void) {
 
     k_strlcpy(g_browser.current_host, host, sizeof(g_browser.current_host));
     g_browser.current_port = port;
+    g_browser.current_is_https = is_https;
 
-    int total = http_get_raw(ip_bytes, port, path, host, (uint8_t *)g_raw_response, sizeof(g_raw_response));
+    int total = is_https
+        ? https_get_raw(ip_bytes, port, path, host, (uint8_t *)g_raw_response, sizeof(g_raw_response))
+        : http_get_raw(ip_bytes, port, path, host, (uint8_t *)g_raw_response, sizeof(g_raw_response));
     if (total <= 0) {
         g_browser.status_color = graphics_rgb(220, 80, 80);
         k_strlcpy(g_browser.status, "Baglanti hatasi ya da yanit yok", sizeof(g_browser.status));
@@ -924,12 +1000,6 @@ static void kbrowser_fetch(void) {
             char resolved[BR_MAX_URL];
             resolve_url(location, resolved, sizeof(resolved));
 
-            if (k_strncmp(resolved, "https://", 8) == 0) {
-                g_browser.status_color = graphics_rgb(220, 150, 60);
-                k_strlcpy(g_browser.status, "Bu adres HTTPS'e yonlendiriyor (henuz desteklenmiyor)", sizeof(g_browser.status));
-                return;
-            }
-
             g_browser.redirect_count++;
             k_strlcpy(g_browser.addr_buf, resolved, sizeof(g_browser.addr_buf));
             g_browser.addr_len = (int)k_strlen(g_browser.addr_buf);
@@ -946,7 +1016,24 @@ static void kbrowser_fetch(void) {
     int body_len = 0;
     uint8_t *body = http_find_body((uint8_t *)g_raw_response, total, &body_len);
 
-    html_to_lines(&g_browser, (const char *)body);
+    /* Content-Encoding: gzip kontrolu ve gerekiyorsa cozme */
+    int header_len_ce = (int)((uint8_t *)body - (uint8_t *)g_raw_response) - 4;
+    if (header_len_ce < 0) header_len_ce = total;
+
+    char content_encoding[32];
+    char *decompressed_body = NULL;
+    if (http_find_header((const uint8_t *)g_raw_response, header_len_ce,
+                          "content-encoding:", content_encoding, sizeof(content_encoding)) &&
+        br_header_value_has_gzip(content_encoding)) {
+        decompressed_body = br_gzip_decompress(body, body_len);
+    }
+
+    html_to_lines(&g_browser, decompressed_body != NULL ? decompressed_body : (const char *)body);
+
+    if (decompressed_body != NULL) {
+        kfree(decompressed_body);
+    }
+
     g_browser.scroll_offset = 0;
 
     if (g_browser.page_title[0] != '\0') {

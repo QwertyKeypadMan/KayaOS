@@ -3,10 +3,11 @@
 
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #define RAMFS_MAX_NODES 128
 #define RAMFS_NAME_MAX 31
-#define RAMFS_FILE_CAPACITY 1024
+#define RAMFS_FILE_CAPACITY 131072  /* eskiden 1024 -- ELF dosyalari icin buyutuldu */
 
 #define RAMFS_ERR_NOT_FOUND -1
 #define RAMFS_ERR_EXISTS -2
@@ -41,6 +42,7 @@ int ramfs_resolve(int cwd, const char *path);
 int ramfs_mkdir(int cwd, const char *path);
 int ramfs_touch(int cwd, const char *path);
 int ramfs_write_file(int cwd, const char *path, const char *data, bool append);
+int ramfs_write_binary(int cwd, const char *path, const void *data, size_t len, bool append);
 int ramfs_remove(int cwd, const char *path);
 int ramfs_find_child(int parent, const char *name);
 void ramfs_path(int node_id, char *out, size_t out_size);

@@ -7,6 +7,8 @@
 #include "kernel/apic.h"
 #include "src/kernel/net/socket.h"
 #include "kernel/io.h"
+#include "kernel/driver/audio/ac97.h"
+#include "kernel/audio/audio.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -173,9 +175,9 @@ static void kterm_dispatch_cmd(const char *input_str) {
     if (k_streq(cmd, "help")) {
         kterm_append_line("Komutlar:", col_info);
         kterm_append_line("help, clear, version, pwd, cd, ls, cat, run", col_info);
-        kterm_append_line("touch, mkdir, write, append, echo, rm", col_info);
-        kterm_append_line("tree, mem, reboot, halt, exit", col_info);
-        kterm_append_line("nettest <ip> <port>  (TCP baglanti + HTTP GET testi)", col_info);
+        kterm_append_line("touch, mkdir, write, append, echo, rm, tree, mem", col_info);
+        kterm_append_line("beep [f] [ms], play <dosya.wav>, volume <0-100>", graphics_rgb(166, 227, 161));
+        kterm_append_line("sndstat, stop, nettest <ip> <p>, reboot, halt, exit", col_info);
     } else if (k_streq(cmd, "clear")) {
         for (int r = 0; r < TERM_ROWS; r++) {
             g_term.lines[r].text[0] = '\0';
@@ -184,8 +186,6 @@ static void kterm_dispatch_cmd(const char *input_str) {
         kterm_append_line(KAYAOS_NAME " " KAYAOS_VERSION " (" KAYAOS_ARCH ")", col_info);
     } else if (k_streq(cmd, "pwd")) {
         kterm_append_line(g_term.cwd_path, col_info);
-    } else if (k_streq(cmd, "erdalhoca")) {
-        kterm_append_line("KSPAR QWERTY TRI0X DAVU ", col_info);
     } else if (k_streq(cmd, "cd")) {
         if (arg[0] == '\0' || k_streq(arg, "/") || k_streq(arg, "~")) {
             g_term.current_dir_node = ramfs_root();
@@ -227,22 +227,22 @@ static void kterm_dispatch_cmd(const char *input_str) {
                         k_strlcat(g_term.cwd_path, arg, sizeof(g_term.cwd_path));
                     }
                 } else {
-                    kterm_append_line("Hata: Hedef bir dizin degil.", col_error);
+                    kterm_append_line("Hata: Hedef bir dizin değil.", col_error);
                 }
             } else {
-                kterm_append_line("Dizin bulunamadi.", col_error);
+                kterm_append_line("Dizin bulunamadı.", col_error);
             }
         }
     } else if (k_streq(cmd, "ls")) {
         int dir = (arg[0] != '\0') ? ramfs_resolve(g_term.current_dir_node, arg) : g_term.current_dir_node;
         if (dir < 0) {
-            kterm_append_line("Dizin bulunamadi.", col_error);
+            kterm_append_line("Dizin bulunamadı.", col_error);
         } else {
             const ramfs_node_t *node = ramfs_get(dir);
             if (node && node->type == RAMFS_NODE_DIR) {
                 int child = node->first_child;
                 if (child < 0) {
-                    kterm_append_line("(Dizin bos)", graphics_rgb(140, 143, 161));
+                    kterm_append_line("(Dizin boş)", graphics_rgb(140, 143, 161));
                 }
                 while (child >= 0) {
                     const ramfs_node_t *cnode = ramfs_get(child);
@@ -258,15 +258,15 @@ static void kterm_dispatch_cmd(const char *input_str) {
         }
     } else if (k_streq(cmd, "cat")) {
         if (arg[0] == '\0') {
-            kterm_append_line("Kullanim: cat <dosya>", col_warn);
+            kterm_append_line("Kullanım: cat <dosya>", col_warn);
         } else {
             int target = ramfs_resolve(g_term.current_dir_node, arg);
             if (target < 0) {
-                kterm_append_line("Dosya bulunamadi.", col_error);
+                kterm_append_line("Dosya bulunamadı.", col_error);
             } else {
                 const ramfs_node_t *node = ramfs_get(target);
                 if (!node || node->type != RAMFS_NODE_FILE) {
-                    kterm_append_line("Hata: Gecerli bir dosya degil.", col_error);
+                    kterm_append_line("Hata: Geçerli bir dosya değil.", col_error);
                 } else if (node->size == 0) {
                     kterm_append_line("(Dosya bos)", graphics_rgb(140, 143, 161));
                 } else {
@@ -291,11 +291,11 @@ static void kterm_dispatch_cmd(const char *input_str) {
         }
     } else if (k_streq(cmd, "run")) {
         if (arg[0] == '\0') {
-            kterm_append_line("Kullanim: run <program.op>", col_warn);
+            kterm_append_line("Kullanım: run <program.op>", col_warn);
         } else if (!has_op_extension(arg)) {
-            kterm_append_line("Hata: Program .op uzantili olmalidir.", col_error);
+            kterm_append_line("Hata: Program .op uzantılı olmalıdır.", col_error);
         } else if (g_run_depth >= 4) {
-            kterm_append_line("Hata: Ic ice program siniri asildi.", col_error);
+            kterm_append_line("Hata: Iç içe program sınırı aşıldı.", col_error);
         } else {
             int target = ramfs_resolve(g_term.current_dir_node, arg);
             if (target < 0) {
@@ -303,7 +303,7 @@ static void kterm_dispatch_cmd(const char *input_str) {
             } else {
                 const ramfs_node_t *node = ramfs_get(target);
                 if (!node || node->type != RAMFS_NODE_FILE) {
-                    kterm_append_line("Hata: Gecerli bir dosya degil.", col_error);
+                    kterm_append_line("Hata: Geçerli bir dosya değil.", col_error);
                 } else {
                     char run_msg[TERM_COLS];
                     k_strlcpy(run_msg, "[run] ", sizeof(run_msg));
@@ -354,16 +354,16 @@ static void kterm_dispatch_cmd(const char *input_str) {
     } else if (k_streq(cmd, "mkdir")) {
         if (arg[0] != '\0') {
             ramfs_mkdir(g_term.current_dir_node, arg);
-            kterm_append_line("Dizin olusturuldu.", col_info);
+            kterm_append_line("Dizin oluşturuldu.", col_info);
         } else {
-            kterm_append_line("Kullanim: mkdir <dizin_adi>", col_warn);
+            kterm_append_line("Kullanım: mkdir <dizin_adı>", col_warn);
         }
     } else if (k_streq(cmd, "touch")) {
         if (arg[0] != '\0') {
             ramfs_touch(g_term.current_dir_node, arg);
-            kterm_append_line("Dosya olusturuldu.", col_info);
+            kterm_append_line("Dosya oluşturuldu.", col_info);
         } else {
-            kterm_append_line("Kullanim: touch <dosya_adi>", col_warn);
+            kterm_append_line("Kullanım: touch <dosya_adı>", col_warn);
         }
     } else if (k_streq(cmd, "write") || k_streq(cmd, "append")) {
         bool is_append = k_streq(cmd, "append");
@@ -388,24 +388,24 @@ static void kterm_dispatch_cmd(const char *input_str) {
         write_text[t_idx] = '\0';
 
         if (file_name[0] == '\0') {
-            kterm_append_line(is_append ? "Kullanim: append <dosya> <metin>" : "Kullanim: write <dosya> <metin>", col_warn);
+            kterm_append_line(is_append ? "Kullanım: append <dosya> <metin>" : "Kullanım: write <dosya> <metin>", col_warn);
         } else {
             int res = ramfs_write_file(g_term.current_dir_node, file_name, write_text, is_append);
             if (res < 0) {
-                kterm_append_line("Yazma hatasi.", col_error);
+                kterm_append_line("Yazma hatası.", col_error);
             } else {
-                kterm_append_line("Dosyaya yazildi.", col_info);
+                kterm_append_line("Dosyaya yazıldı.", col_info);
             }
         }
     } else if (k_streq(cmd, "echo")) {
         kterm_append_line(arg, col_text);
     } else if (k_streq(cmd, "rm")) {
         if (arg[0] == '\0') {
-            kterm_append_line("Kullanim: rm <dosya_veya_dizin>", col_warn);
+            kterm_append_line("Kullanım: rm <dosya_veya_dizin>", col_warn);
         } else {
             int res = ramfs_remove(g_term.current_dir_node, arg);
             if (res < 0) {
-                kterm_append_line("Silme hatasi.", col_error);
+                kterm_append_line("Silme hatası.", col_error);
             } else {
                 kterm_append_line("Silindi.", col_info);
             }
@@ -413,7 +413,7 @@ static void kterm_dispatch_cmd(const char *input_str) {
     } else if (k_streq(cmd, "tree")) {
         int target = (arg[0] != '\0') ? ramfs_resolve(g_term.current_dir_node, arg) : g_term.current_dir_node;
         if (target < 0) {
-            kterm_append_line("Dizin bulunamadi.", col_error);
+            kterm_append_line("Dizin bulunamadı.", col_error);
         } else {
             kterm_tree_recursive(target, 0);
         }
@@ -437,11 +437,11 @@ static void kterm_dispatch_cmd(const char *input_str) {
         k_strlcat(buf, num, sizeof(buf));
         kterm_append_line(buf, col_info);
     } else if (k_streq(cmd, "reboot")) {
-        kterm_append_line("Yeniden baslatiliyor...", col_warn);
+        kterm_append_line("Yeniden başlatılıyor...", col_warn);
         outb(0x64, 0xFE);
         for (;;) { __asm__ __volatile__("hlt"); }
     } else if (k_streq(cmd, "halt")) {
-        kernel_panic("Kullanici istegi ile sistem durduruldu.");
+        kernel_panic("Kullanıcı isteği ile sistem durduruldu.");
         for (;;) { __asm__ __volatile__("cli; hlt"); }
     } else if (k_streq(cmd, "nettest")) {
         char ip_str[32];
@@ -460,13 +460,13 @@ static void kterm_dispatch_cmd(const char *input_str) {
         int port = parse_uint_simple(port_str);
 
         if (ip_str[0] == '\0' || port <= 0 || port > 65535 || !parse_ipv4(ip_str, ip_bytes)) {
-            kterm_append_line("Kullanim: nettest <ip> <port>  (orn: nettest 10.0.2.2 8080)", col_warn);
+            kterm_append_line("Kullanım: nettest <ip> <port>  (örn: nettest 10.0.2.2 8080)", col_warn);
         } else {
-            kterm_append_line("Baglaniliyor...", col_info);
+            kterm_append_line("Bağlanılıyor...", col_info);
 
             int sock = k_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             if (sock < 0) {
-                kterm_append_line("Soket olusturulamadi.", col_error);
+                kterm_append_line("Soket olşsturulamadı.", col_error);
             } else {
                 struct sockaddr_in dest_addr;
                 dest_addr.sin_family = AF_INET;
@@ -485,7 +485,7 @@ static void kterm_dispatch_cmd(const char *input_str) {
                     char numbuf[12];
                     char line[TERM_COLS];
                     u32_to_str((uint32_t)(sent > 0 ? sent : 0), numbuf);
-                    k_strlcpy(line, "Gonderilen bayt: ", sizeof(line));
+                    k_strlcpy(line, "Gönderilen bayt: ", sizeof(line));
                     k_strlcat(line, numbuf, sizeof(line));
                     kterm_append_line(line, col_info);
 
@@ -502,7 +502,7 @@ static void kterm_dispatch_cmd(const char *input_str) {
                     rx[total] = '\0';
 
                     u32_to_str((uint32_t)total, numbuf);
-                    k_strlcpy(line, "Alinan bayt: ", sizeof(line));
+                    k_strlcpy(line, "Alınan bayt: ", sizeof(line));
                     k_strlcat(line, numbuf, sizeof(line));
                     kterm_append_line(line, col_info);
 
@@ -518,9 +518,134 @@ static void kterm_dispatch_cmd(const char *input_str) {
 
                     k_close_socket(sock);
                 } else {
-                    kterm_append_line("TCP el sikisma BASARISIZ (zaman asimi).", col_error);
+                    kterm_append_line("TCP el şıkışma BASARISIZ sonuçlandı (zaman aşımı).", col_error);
                     k_close_socket(sock);
                 }
+            }
+        }
+    } else if (k_streq(cmd, "beep")) {
+        char f_str[16] = {0}, d_str[16] = {0}, v_str[16] = {0};
+        int ai = 0, di = 0, vi = 0, idx = 0;
+        while (arg[idx] == ' ') idx++;
+        while (arg[idx] != '\0' && arg[idx] != ' ' && ai < 15) f_str[ai++] = arg[idx++];
+        while (arg[idx] == ' ') idx++;
+        while (arg[idx] != '\0' && arg[idx] != ' ' && di < 15) d_str[di++] = arg[idx++];
+        while (arg[idx] == ' ') idx++;
+        while (arg[idx] != '\0' && arg[idx] != ' ' && vi < 15) v_str[vi++] = arg[idx++];
+
+        int freq = (f_str[0] != '\0') ? parse_uint_simple(f_str) : 440;
+        int dur  = (d_str[0] != '\0') ? parse_uint_simple(d_str) : 300;
+        int vol  = (v_str[0] != '\0') ? parse_uint_simple(v_str) : 80;
+
+        if (freq <= 0 || freq > 20000) freq = 440;
+        if (dur <= 0 || dur > 10000) dur = 300;
+        if (vol <= 0 || vol > 100) vol = 80;
+
+        if (!ac97_is_present()) {
+            kterm_append_line("AC97 ses kartı tespit edilemedi.", col_error);
+        } else {
+            char msg[TERM_COLS];
+            char num1[12], num2[12];
+            u32_to_str((uint32_t)freq, num1);
+            u32_to_str((uint32_t)dur, num2);
+            k_strlcpy(msg, "Bip: ", sizeof(msg));
+            k_strlcat(msg, num1, sizeof(msg));
+            k_strlcat(msg, "Hz (", sizeof(msg));
+            k_strlcat(msg, num2, sizeof(msg));
+            k_strlcat(msg, "ms)", sizeof(msg));
+            kterm_append_line(msg, graphics_rgb(166, 227, 161));
+
+            audio_beep((uint32_t)freq, (uint32_t)dur, (uint8_t)vol);
+        }
+    } else if (k_streq(cmd, "play")) {
+        if (arg[0] == '\0') {
+            kterm_append_line("Kullanım: play <dosya.wav>", col_warn);
+        } else if (!ac97_is_present()) {
+            kterm_append_line("AC97 ses kartı tespit edilemedi.", col_error);
+        } else {
+            char msg[TERM_COLS];
+            k_strlcpy(msg, "Caliniyor: ", sizeof(msg));
+            k_strlcat(msg, arg, sizeof(msg));
+            kterm_append_line(msg, graphics_rgb(166, 227, 161));
+
+            if (!audio_play_wav_file(arg)) {
+                kterm_append_line("Hata: WAV dosyası oynatılamadı.", col_error);
+            }
+        }
+    } else if (k_streq(cmd, "volume")) {
+        if (arg[0] == '\0') {
+            ac97_info_t info;
+            ac97_get_info(&info);
+            if (info.present) {
+                char msg[TERM_COLS], num[12];
+                u32_to_str((uint32_t)info.master_volume, num);
+                k_strlcpy(msg, "Ses Seviyesi: %", sizeof(msg));
+                k_strlcat(msg, num, sizeof(msg));
+                kterm_append_line(msg, col_info);
+            } else {
+                kterm_append_line("AC97 ses kartı tespit edilemedi.", col_error);
+            }
+        } else {
+            int vol = parse_uint_simple(arg);
+            if (vol < 0 || vol > 100) {
+                kterm_append_line("Kullanım: volume <0-100>", col_warn);
+            } else {
+                audio_set_volume((uint8_t)vol, (uint8_t)vol);
+                char msg[TERM_COLS], num[12];
+                u32_to_str((uint32_t)vol, num);
+                k_strlcpy(msg, "Ses ayarlandı: %", sizeof(msg));
+                k_strlcat(msg, num, sizeof(msg));
+                kterm_append_line(msg, graphics_rgb(166, 227, 161));
+            }
+        }
+    } else if (k_streq(cmd, "sndstat")) {
+        ac97_info_t info;
+        ac97_get_info(&info);
+        if (!info.present) {
+            kterm_append_line("AC97: Donanım tespit edilemedi.", col_error);
+        } else {
+            kterm_append_line("=== AC97 Audio Status ===", graphics_rgb(166, 227, 161));
+
+            char line[TERM_COLS], num[16];
+            k_strlcpy(line, "Mixer: 0x", sizeof(line));
+            u32_to_str((uint32_t)info.nambar, num);
+            k_strlcat(line, num, sizeof(line));
+            k_strlcat(line, " | BusMaster: 0x", sizeof(line));
+            u32_to_str((uint32_t)info.nabmbar, num);
+            k_strlcat(line, num, sizeof(line));
+            kterm_append_line(line, col_info);
+
+            k_strlcpy(line, "Sample Rate: ", sizeof(line));
+            u32_to_str(info.sample_rate, num);
+            k_strlcat(line, num, sizeof(line));
+            k_strlcat(line, " Hz", sizeof(line));
+            if (info.vra_supported) k_strlcat(line, " (VRA)", sizeof(line));
+            kterm_append_line(line, col_info);
+
+            k_strlcpy(line, "Master: %", sizeof(line));
+            u32_to_str((uint32_t)info.master_volume, num);
+            k_strlcat(line, num, sizeof(line));
+            k_strlcat(line, " | PCM: %", sizeof(line));
+            u32_to_str((uint32_t)info.pcm_volume, num);
+            k_strlcat(line, num, sizeof(line));
+            kterm_append_line(line, col_info);
+
+            k_strlcpy(line, "Durum: ", sizeof(line));
+            k_strlcat(line, info.playing ? "CALIYOR (DMA Aktif)" : "BOSTA", sizeof(line));
+            kterm_append_line(line, info.playing ? graphics_rgb(166, 227, 161) : col_text);
+        }
+    } else if (k_streq(cmd, "stop")) {
+        audio_stop();
+        kterm_append_line("Ses durduruldu.", col_info);
+    } else if (k_streq(cmd, "runelf")) {
+        if (arg[0] == '\0') {
+            kterm_append_line("Kullanım: runelf <dosya>  (örn: runelf /hello.elf)", col_warn);
+        } else {
+            kterm_append_line("ELF yukleniyor ve Ring3'e geciliyor...", col_info);
+            extern int run_elf_from_ramfs(const char *filename);
+            int rc = run_elf_from_ramfs(arg);
+            if (rc < 0) {
+                kterm_append_line("ELF yüklenemedi (serial log'a bak).", col_error);
             }
         }
     } else if (k_streq(cmd, "exit")) {
@@ -654,7 +779,7 @@ void kterm_open(void) {
     
     /* Karşılama Mesajları */
     kterm_append_line("KayaOS Terminal v1.0", graphics_rgb(137, 220, 235));
-    kterm_append_line("Yardim icin 'help' yazin.", graphics_rgb(140, 143, 161));
+    kterm_append_line("Yardım için 'help' yazın.", graphics_rgb(140, 143, 161));
 
     gui_set_key_callback(win, kterm_on_key);
     gui_set_close_callback(win, kterm_on_close);
@@ -683,7 +808,7 @@ void kernel_panic(const char *reason) {
     ui_draw_text("         *** KERNEL PANIC ***          ", 40, 60, text_color, bg_color, 14.0f);
     ui_draw_text("========================================", 40, 80, text_color, bg_color, 14.0f);
 
-    ui_draw_text("KayaOS kritik bir hata nedeniyle durduruldu.", 40, 120, text_color, bg_color, 14.0f);
+    ui_draw_text("KayaOS krıtik bir hata nedeniyle durduruldu.", 40, 120, text_color, bg_color, 14.0f);
     ui_draw_text("Sebep:", 40, 150, text_color, bg_color, 14.0f);
     
     if (reason && reason[0] != '\0') {

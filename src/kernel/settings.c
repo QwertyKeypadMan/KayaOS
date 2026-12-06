@@ -24,8 +24,8 @@ static int s_hover_tb     = -1;
 
 /* Dosya Yolları */
 static const char *s_cursor_paths[2] = {
-    "cursor.bmp",
-    "cursor_white.bmp"
+    "cursorblack.png",
+    "cursorwhite.png"
 };
 
 static const char *s_wallpaper_paths[3] = {
@@ -76,16 +76,16 @@ void settings_draw(gui_window_t *win, int cx, int cy, int cw, int ch) {
     int content_x = cx + sidebar_w + 20;
     int content_y = cy + 20;
 
-    ui_draw_text("Gorunum Ayarlari", content_x, content_y, text_col, bg_main, 16.0f);
+    ui_draw_text("Görünüm Ayarları", content_x, content_y, text_col, bg_main, 16.0f);
     
     /* --- BÖLÜM 1: Fare İmleci Rengi --- */
     int section1_y = content_y + 35;
-    ui_draw_text("Fare Imleci", content_x, section1_y, dim_text, bg_main, 12.0f);
+    ui_draw_text("Fare İmleçi", content_x, section1_y, dim_text, bg_main, 12.0f);
 
     int card_w = 160;
     int card_h = 42;
     int cursor_cards_y = section1_y + 20;
-    const char *cursor_names[2] = { "Siyah (cursor.bmp)", "Beyaz (cursorwhite.bmp)" };
+    const char *cursor_names[2] = { "Siyah", "Beyaz" };
 
     for (int i = 0; i < 2; i++) {
         int card_x = content_x + (i * (card_w + 12));
@@ -111,7 +111,7 @@ void settings_draw(gui_window_t *win, int cx, int cy, int cw, int ch) {
     int wp_cards_y = section2_y + 20;
     int wp_card_w = 110;
     int wp_card_h = 60;
-    const char *wp_names[3] = { "wallpaper.bmp", "wl2.bmp", "wl3.bmp" };
+    const char *wp_names[3] = { "wallpaper.png", "wl1.png", "wl2.png", "wallpaper.jpeg" };
 
     for (int i = 0; i < 3; i++) {
         int card_x = content_x + (i * (wp_card_w + 10));
@@ -130,12 +130,12 @@ void settings_draw(gui_window_t *win, int cx, int cy, int cw, int ch) {
 
     /* --- BÖLÜM 3: Görev Çubuğu Konumu --- */
     int section3_y = wp_cards_y + wp_card_h + 25;
-    ui_draw_text("Gorev Cubugu Konumu", content_x, section3_y, dim_text, bg_main, 12.0f);
+    ui_draw_text("Görev Çubugu Konumu", content_x, section3_y, dim_text, bg_main, 12.0f);
 
     int tb_cards_y = section3_y + 20;
     int tb_card_w = 160;
     int tb_card_h = 42;
-    const char *tb_names[2] = { "Ustte", "Altta" };
+    const char *tb_names[2] = { "Üstte", "Altta" };
     int current_tb_pos = gui_get_taskbar_position();
 
     for (int i = 0; i < 2; i++) {
@@ -234,18 +234,18 @@ void settings_handle_mouse(int win_id, int mouse_x, int mouse_y, uint8_t buttons
         if (new_hover_cursor != -1 && g_settings.selected_cursor != new_hover_cursor) {
             g_settings.selected_cursor = new_hover_cursor;
             gui_set_cursor(s_cursor_paths[new_hover_cursor]);
-            gui_notify("Imlec degistirildi.");
+            gui_notify("Imleç değiştirildi.");
             s_is_dirty = true;
         } 
         else if (new_hover_wp != -1 && g_settings.selected_wallpaper != new_hover_wp) {
             g_settings.selected_wallpaper = new_hover_wp;
             gui_set_wallpaper(s_wallpaper_paths[new_hover_wp]);
-            gui_notify("Duvar kagidi degistirildi.");
+            gui_notify("Duvar kağıdı değiştirildi.");
             s_is_dirty = true;
         } 
         else if (new_hover_tb != -1 && gui_get_taskbar_position() != new_hover_tb) {
             gui_set_taskbar_position(new_hover_tb);
-            gui_notify(new_hover_tb == 0 ? "Gorev cubugu ustte." : "Gorev cubugu altta.");
+            gui_notify(new_hover_tb == 0 ? "Görev çubugu ustte." : "Görev çubugu altta.");
             s_is_dirty = true;
         }
     }

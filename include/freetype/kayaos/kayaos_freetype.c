@@ -19,7 +19,7 @@ extern void    *k_malloc( size_t size );
 
 #define KFT_MAX_FACES        4
 #define KFT_MAX_SIZE_SLOTS   6     /* Yuz basina en fazla farkli font boyutu */
-#define KFT_GLYPH_CACHE_N    128   /* ASCII 0..127, graphics.c ile ayni sinir */
+#define KFT_GLYPH_CACHE_N    384   /* U+0000..U+017F: ASCII + Latin-1 + Latin Ext-A (Turkce dahil) */
 
 typedef struct {
     bool     valid;
@@ -107,14 +107,42 @@ static kft_size_slot_t *get_size_slot( kft_face_slot_t *fs, float font_size )
     return 0; /* KFT_MAX_SIZE_SLOTS doldu */
 }
 
-/* Bir ASCII karakteri rasterize edip (gerekirse) onbellege yazar. */
-static kft_glyph_t *rasterize_glyph( kft_face_slot_t *fs, kft_size_slot_t *slot,
-                                      FT_Face face, char ch )
+/* UTF-8 dizisinden bir sonraki codepoint'i okur, *i'yi ilerletir.
+ * Gecersiz/eksik dizilerde '?' doner ve 1 bayt ilerler. */
+static uint32_t kft_utf8_next( const char *s, size_t *i )
 {
-    if ( ch < 0 || ch > 127 )
-        ch = ' ';
+    const unsigned char *p = (const unsigned char *)s + *i;
+    uint32_t c = p[0];
 
-    kft_glyph_t *g = &slot->glyphs[(unsigned char)ch];
+    if ( c < 0x80 ) {
+        *i += 1;
+        return c;
+    }
+    if ( (c & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80 ) {
+        *i += 2;
+        return ((c & 0x1Fu) << 6) | (p[1] & 0x3Fu);
+    }
+    if ( (c & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 ) {
+        *i += 3;
+        return ((c & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu);
+    }
+    if ( (c & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80 ) {
+        *i += 4;
+        return ((c & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu);
+    }
+    *i += 1;
+    return '?';
+}
+
+/* Bir codepoint'i rasterize edip (gerekirse) onbellege yazar.
+ * Onbellek araligi disindaki codepoint'ler '?' olarak cizilir. */
+static kft_glyph_t *rasterize_glyph( kft_face_slot_t *fs, kft_size_slot_t *slot,
+                                      FT_Face face, uint32_t cp )
+{
+    if ( cp >= KFT_GLYPH_CACHE_N )
+        cp = '?';
+
+    kft_glyph_t *g = &slot->glyphs[cp];
     if ( g->valid ) {
         s_glyphs_from_cache++;
         return g;
@@ -123,7 +151,7 @@ static kft_glyph_t *rasterize_glyph( kft_face_slot_t *fs, kft_size_slot_t *slot,
     (void)fs;
 
     /* 1. Glifi Vektör Olarak Yükle */
-    if ( FT_Load_Char( face, (FT_ULong)(unsigned char)ch, FT_LOAD_NO_HINTING ) != 0 ) {
+    if ( FT_Load_Char( face, (FT_ULong)cp, FT_LOAD_NO_HINTING ) != 0 ) {
         g->valid = true;
         g->width = g->height = 0;
         g->advance = 0;
@@ -226,8 +254,8 @@ void kayaos_ft_draw_text( int font_handle,
     int baseline = y + ascent;
     int cursor_x = x;
 
-    for ( size_t i = 0; text[i] != '\0'; i++ ) {
-        char ch = text[i];
+    for ( size_t i = 0; text[i] != '\0'; ) {
+        uint32_t ch = kft_utf8_next( text, &i );
 
         if ( ch == '\n' ) {
             cursor_x = x;
@@ -268,4 +296,11 @@ void kayaos_ft_debug_stats( void )
 {
     (void)s_glyphs_rasterized;
     (void)s_glyphs_from_cache;
+}
+
+FT_Face kayaos_ft_get_face( int font_handle )
+{
+    if ( font_handle < 0 || font_handle >= KFT_MAX_FACES || !s_faces[font_handle].used )
+        return 0;
+    return s_faces[font_handle].face;
 }

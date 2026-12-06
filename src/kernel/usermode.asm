@@ -1,73 +1,51 @@
-; src/kernel/usermode.asm
+; KayaOS - Ring0 -> Ring3 Gecisi
+; ---------------------------------------------------------------
+; void enter_usermode(uint32_t entry, uint32_t user_stack_top, uint32_t user_cr3);
+;
+; Bu fonksiyon NORMAL SEKILDE GERI DONMEZ -- cagirdiktan sonraki C kodu
+; asla calismaz. "Donus" (process exit), syscall_do_exit()'in cagirdigi
+; sonsuz hlt donguesuyle olur (henuz gercek bir scheduler/context-switch
+; yok -- bu ayri, buyuk bir sonraki proje).
+;
+; Selector degerleri gdt.c'deki tanimlarla birebir eslesir:
+;   0x1B = Kullanici Kod Segmenti (index 3, RPL=3)
+;   0x23 = Kullanici Veri Segmenti (index 4, RPL=3)
+
 [BITS 32]
-
 global enter_usermode
-global isr_syscall_entry
-extern sys_invoke
 
-; -----------------------------------------------------------------------------
-; void enter_usermode(uint32_t entry_point, uint32_t user_stack_top);
-; -----------------------------------------------------------------------------
+section .text
 enter_usermode:
-    mov ecx, [esp + 4]          ; entry_point
-    mov edx, [esp + 8]          ; user_stack_top
+    mov eax, [esp + 4]     ; entry point
+    mov ebx, [esp + 8]     ; kullanici yigin tepesi
+    mov ecx, [esp + 12]    ; kullanici sayfa dizini (fiziksel adres, CR3)
 
-    ; Data segmentlerini Ring 3 (0x23) olarak ayarla
-    mov ax, 0x23
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
+    ; Yeni adres alanina gec. Kernel'in kendi kodu (bu fonksiyon dahil) ve
+    ; identity-map bolgesi HER adres alaninda ortak oldugu icin (bkz.
+    ; paging_create_address_space()), bu satirdan hemen sonraki kodun
+    ; calismaya devam etmesi guvenlidir.
+    mov cr3, ecx
 
-    ; IRET Stack Çerçevesi Hazırlığı:
-    ; [SS] -> [ESP] -> [EFLAGS] -> [CS] -> [EIP]
-    push 0x23                   ; User SS (Data Segment | RPL 3)
-    push edx                   ; User ESP
-    
-    pushfd                      ; Mevcut EFLAGS'ı al
-    pop eax
-    or eax, 0x200               ; IF (Interrupt Flag) = 1 (Kesmeleri aç)
-    push eax                    ; EFLAGS
-    
-    push 0x1B                   ; User CS (Code Segment | RPL 3)
-    push ecx                    ; User EIP (Atlanacak Entry Point)
+    ; Kullanici veri segmentlerini yukle (ds=es=fs=gs=0x23).
+    ; NOT: Bu basitlestirilmis bir varsayimdir -- normal, TLS kullanmayan
+    ; duz bellek modelli bir programda hepsi ayni segmenti kullanir.
+    mov dx, 0x23
+    mov ds, dx
+    mov es, dx
+    mov fs, dx
+    mov gs, dx
 
-    iret                        ; Ring 3'e geçiş!
+    ; iret icin sahte bir kesme cercevesi kur.
+    ; Ters sirada push edilir: SS, ESP, EFLAGS, CS, EIP
+    push 0x23               ; SS (kullanici veri, RPL=3)
+    push ebx                ; ESP (kullanici yigin tepesi)
 
-; -----------------------------------------------------------------------------
-; int 0x80 Syscall Assembly Handler
-; EAX: handle, EBX: action, ECX: arg
-; -----------------------------------------------------------------------------
-isr_syscall_entry:
-    cli                         ; Kesme içinde çakışmayı önle
-    push ds
-    push es
-    push fs
-    push gs
-    pusha                       ; Tüm genel register'ları sakla
+    pushfd
+    pop edx
+    or  edx, 0x200           ; IF=1 -- Ring3'te kesmeler acik olmali
+    push edx                 ; EFLAGS
 
-    ; Kernel Segmentlerini Yükle
-    mov ax, 0x10
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
+    push 0x1B                ; CS (kullanici kod, RPL=3)
+    push eax                 ; EIP (giris noktasi)
 
-    ; C Tarafındaki sys_invoke(handle, action, arg) Çağrısı
-    push ecx                    ; Arg 3: arg (void*)
-    push ebx                    ; Arg 2: action (uint32_t)
-    push eax                    ; Arg 1: handle (handle_t)
-    call sys_invoke
-    add esp, 12                 ; Argümanları temizle
-
-    ; sys_invoke'un dönüş değerini (EAX) pusha bloğundaki EAX yerine yaz
-    ; pusha yapısı: EDI(0), ESI(4), EBP(8), ESP(12), EBX(16), EDX(20), ECX(24), EAX(28)
-    mov [esp + 28], eax
-
-    popa
-    pop gs
-    pop fs
-    pop es
-    pop ds
-    sti
-    iret                        ; Ring 3'e geri dön
+    iret                     ; Ring3'e atla

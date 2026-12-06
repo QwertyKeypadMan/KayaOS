@@ -360,7 +360,53 @@ int ramfs_write_file(int cwd, const char *path, const char *data, bool append)
     nodes[file].data[nodes[file].size] = '\0';
     return file;
 }
- 
+
+/* Binary-safe yazma: NUL bayti icerebilen veriler icin (resim, arsiv
+ * icerigi, ELF vb). ramfs_write_file'in aksine k_strlen kullanmaz,
+ * caller'in verdigi len parametresine gore kopyalar. */
+int ramfs_write_binary(int cwd, const char *path, const void *data, size_t len, bool append)
+{
+    char name[RAMFS_NAME_MAX + 1];
+    int parent = parent_for_path(cwd, path, name);
+    if (parent < 0) {
+        return parent;
+    }
+
+    int file = ramfs_find_child(parent, name);
+    if (file == RAMFS_ERR_NOT_FOUND) {
+        file = create_node(parent, RAMFS_NODE_FILE, name);
+    }
+
+    if (file < 0) {
+        return file;
+    }
+
+    if (nodes[file].type != RAMFS_NODE_FILE) {
+        return RAMFS_ERR_IS_DIR;
+    }
+
+    if (append) {
+        if (nodes[file].size + len > RAMFS_FILE_CAPACITY) {
+            return RAMFS_ERR_TOO_BIG;
+        }
+        k_memcpy(nodes[file].data + nodes[file].size, data, len);
+        nodes[file].size += len;
+        if (nodes[file].size <= RAMFS_FILE_CAPACITY) {
+            nodes[file].data[nodes[file].size] = '\0';
+        }
+        return file;
+    }
+
+    if (len > RAMFS_FILE_CAPACITY) {
+        return RAMFS_ERR_TOO_BIG;
+    }
+
+    k_memcpy(nodes[file].data, data, len);
+    nodes[file].size = len;
+    nodes[file].data[nodes[file].size] = '\0';
+    return file;
+}
+
 int ramfs_remove(int cwd, const char *path)
 {
     int target = ramfs_resolve(cwd, path);

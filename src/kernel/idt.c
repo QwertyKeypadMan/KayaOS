@@ -183,7 +183,14 @@ void idt_init(void) {
     SET(8);  SET(10); SET(11); SET(12);
     SET(13); SET(14); SET(16); SET(17);
     SET(18); SET(19);
-    #undef SET
+    /* int 0x80 (Ring3'ten cagrilabilen syscall kapisi) -- daha once
+     * tanimliydi ama hicbir yerden CAGRILMIYORDU, bu yuzden isr_syscall_entry
+     * hic IDT'ye kaydedilmiyordu. */
+    syscall_init();
+
+    /* APIC Timer Kesmesi (Vektor 0x20 = 32) -> Preemptive Scheduler */
+    extern void isr_timer_entry(void);
+    idt_set_gate(0x20, (uint32_t)isr_timer_entry, 0x08, 0x8E);
 
     __asm__ __volatile__("lidt (%0)" : : "r"(&idtp));
 }

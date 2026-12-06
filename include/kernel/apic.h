@@ -18,6 +18,9 @@ void lapic_init(void);
 // Eski PIC'i susturmak için kmain içinde çağrılacak fonksiyon
 void disable_legacy_pic(void);
 
+// APIC Kesme Tamamlandı (End of Interrupt) Bildirimi
+void lapic_eoi(void);
+
 /* 
  * Eğer başka dosyalarda 'timer_ticks' gibi bir sayaç tutuyorsan, 
  * 'extern' ile tanımlayarak diğer dosyaların bu değişkene 

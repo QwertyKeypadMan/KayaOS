@@ -117,6 +117,14 @@ void ac97_stop(void);
 bool ac97_is_playing(void);
 void ac97_poll(void);
 
+/* Kesintisiz akis modu (oyun/mikser icin dusuk gecikme): surucu DMA'yi surekli
+ * calistirir, her tampon bittikce uretici (producer) cagrilir.
+ * Cikis: 16-bit isaretli stereo, araya girmeli (L,R,L,R...), `frames` cerceve. */
+typedef void (*ac97_producer_t)(int16_t *stereo_out, uint32_t frames);
+bool ac97_stream_start(ac97_producer_t producer);
+void ac97_stream_stop(void);
+void ac97_stream_pump(void);   /* sik sik cagrilmali (ana dongu, bekleme dongusu...) */
+
 /* Dahili Bip/Ton Sentezleyici */
 void ac97_beep(uint32_t freq_hz, uint32_t duration_ms, uint8_t volume_pct);
 

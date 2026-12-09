@@ -49,6 +49,7 @@ typedef struct {
     int level;
 
     uint32_t frame_count;
+    uint32_t last_step_ms;
     uint32_t drop_ticks;
     uint32_t rng_seed;
 } tetris_game_t;
@@ -289,8 +290,12 @@ void tetris_draw_cb(gui_window_t *win, int cx, int cy, int cw, int ch) {
 
     g_tetris.frame_count++;
     g_tetris.rng_seed += g_tetris.frame_count;
-    if (g_tetris.frame_count % g_tetris.drop_ticks == 0) {
-        tetris_update();
+    {
+        uint32_t now_ms = kclock_ms();
+        if (now_ms - g_tetris.last_step_ms >= g_tetris.drop_ticks * 16u) {
+            g_tetris.last_step_ms = now_ms;
+            tetris_update();
+        }
     }
 
     uint32_t bg_col      = graphics_rgb(24, 25, 38);   /* Arka Plan */

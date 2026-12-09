@@ -54,6 +54,10 @@ typedef struct {
 
 static ac97_state_t g_ac97 = {0};
 
+/* Kesintisiz akis modu durumu (ayrintilar dosyanin sonundaki bolumde) */
+static ac97_producer_t g_stream_cb = NULL;
+static bool g_stream_running = false;
+
 /* =========================================================================
  * I/O YARDIMCI FONKSIYONLARI
  * ========================================================================= */
@@ -441,6 +445,7 @@ void ac97_get_info(ac97_info_t *out_info) {
 
 bool ac97_write_stream(const void *data, size_t size_bytes) {
     if (!g_ac97.initialized || !data || size_bytes == 0) return false;
+    if (g_stream_cb) return false; /* akis modu aktifken kuyruk kullanilamaz */
 
     const uint8_t *src = (const uint8_t *)data;
     size_t space_left = AC97_QUEUE_CAPACITY - g_ac97.queue_count;
@@ -570,7 +575,99 @@ bool ac97_is_playing(void) {
     return g_ac97.is_playing;
 }
 
+/* =========================================================================
+ * KESINTISIZ AKIS MODU
+ * DMA surekli calisir; donanimin onunde hep AC97_STREAM_AHEAD tampon hazir
+ * tutulur. Her tampon 1024 cerceve = 48kHz'de ~21ms.
+ * Gecikme ~ AHEAD * 21ms; kucuk deger = daha az gecikme, buyuk deger = takilmaya
+ * karsi daha guvenli. Pompa her ~20ms'de bir cagrilirsa 4 idealdir.
+ * ========================================================================= */
+#define AC97_STREAM_AHEAD 4
+#define AC97_STREAM_MAX_FILL_PER_PUMP 8
+
+static void ac97_stream_fill_slot(uint8_t slot) {
+    int16_t *dst = (int16_t *)g_ac97.dma_buffers[slot];
+    g_stream_cb(dst, AC97_BDL_BUFFER_BYTES / 4);
+    g_ac97.bdl_table[slot].paddr = (uint32_t)(uintptr_t)dst;
+    g_ac97.bdl_table[slot].length = (uint16_t)(AC97_BDL_BUFFER_BYTES / 2);
+    g_ac97.bdl_table[slot].flags = 0;
+}
+
+static void ac97_stream_restart(void) {
+    ac97_bm_write8(AC97_PO_CR, 0);
+    ac97_reset_bus_master();
+    ac97_bm_write32(AC97_PO_BDBAR, (uint32_t)(uintptr_t)g_ac97.bdl_table);
+
+    for (int i = 0; i < AC97_STREAM_AHEAD; i++) {
+        ac97_stream_fill_slot((uint8_t)i);
+    }
+    g_ac97.last_valid_idx = AC97_STREAM_AHEAD - 1;
+    ac97_bm_write8(AC97_PO_LVI, g_ac97.last_valid_idx);
+    ac97_bm_write8(AC97_PO_CR, AC97_CR_RPBM);
+
+    g_ac97.is_playing = true;
+    g_stream_running = true;
+}
+
+bool ac97_stream_start(ac97_producer_t producer) {
+    if (!g_ac97.initialized || !producer) return false;
+    if (g_ac97.is_playing) ac97_stop();
+    if (g_ac97.sample_rate != 48000) ac97_set_sample_rate(48000);
+    g_stream_cb = producer;
+    ac97_stream_restart();
+    return true;
+}
+
+void ac97_stream_stop(void) {
+    if (!g_stream_cb) return;
+    g_stream_cb = NULL;
+    g_stream_running = false;
+    if (!g_ac97.initialized) return;
+    ac97_bm_write8(AC97_PO_CR, 0);
+    ac97_reset_bus_master();
+    g_ac97.is_playing = false;
+    for (int i = 0; i < AC97_BDL_ENTRIES; i++) {
+        k_memset(g_ac97.dma_buffers[i], 0, AC97_BDL_BUFFER_BYTES);
+    }
+}
+
+void ac97_stream_pump(void) {
+    if (!g_stream_cb || !g_ac97.initialized) return;
+    if (!g_stream_running) { ac97_stream_restart(); return; }
+
+    uint16_t sr = ac97_bm_read16(AC97_PO_SR);
+    uint8_t civ = ac97_bm_read8(AC97_PO_CIV);
+
+    if (sr & (AC97_SR_BCIS | AC97_SR_LVBCI | AC97_SR_FIFOE)) {
+        ac97_bm_write16(AC97_PO_SR, sr & (AC97_SR_BCIS | AC97_SR_LVBCI | AC97_SR_FIFOE));
+    }
+
+    /* DMA sonuna kadar calip durdu (takilma): tamamen yeniden baslat. */
+    if (sr & AC97_SR_DCH) {
+        ac97_stream_restart();
+        return;
+    }
+
+    uint8_t lvi = g_ac97.last_valid_idx;
+    uint8_t ahead = (uint8_t)((lvi - civ) & (AC97_BDL_ENTRIES - 1));
+    int filled = 0;
+
+    while (ahead < AC97_STREAM_AHEAD && filled < AC97_STREAM_MAX_FILL_PER_PUMP) {
+        uint8_t slot = (uint8_t)((lvi + 1) & (AC97_BDL_ENTRIES - 1));
+        ac97_stream_fill_slot(slot);
+        lvi = slot;
+        ahead++;
+        filled++;
+    }
+
+    if (filled) {
+        g_ac97.last_valid_idx = lvi;
+        ac97_bm_write8(AC97_PO_LVI, lvi);
+    }
+}
+
 void ac97_poll(void) {
+    if (g_stream_cb) { ac97_stream_pump(); return; }
     if (!g_ac97.initialized || !g_ac97.is_playing) return;
 
     uint8_t civ = ac97_bm_read8(AC97_PO_CIV);

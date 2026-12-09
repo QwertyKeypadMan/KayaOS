@@ -1,4 +1,5 @@
 #include "kernel/gui.h"
+#include "kernel/kclock.h"
 #include "kernel/graphics.h"
 #include "kernel/assets.h"
 #include "kernel/bmp.h"
@@ -80,7 +81,7 @@ extern void kfree(void *ptr);
 #define COLOR_ACCENT_BLUE    graphics_rgb(59, 130, 246)   /* Canlı Mavi Vurgu (Tailwind-style) */
 #define COLOR_HOVER_BG       graphics_rgb(42, 48, 64)     /* Yumuşak Hover Arka Planı */
 #define COLOR_TEXT_MAIN      graphics_rgb(243, 244, 246)   /* Yüksek Kontrast Ana Metin */
-#define COLOR_TEXT_MUTED     graphics_rgb(156, 163, 175)   /* Sönük/İkincil Metin */
+#define COLOR_TEXT_MUTED     graphics_rgb(243, 244, 246)   /* Sönük/İkincil Metin */
 
 /* Ek Vurgu ve Işık Renkleri */
 #define COLOR_ACCENT_GLOW    graphics_rgb(96, 165, 250)   /* Aktif Pencere Üst Çizgisi */
@@ -568,6 +569,8 @@ static void ensure_chrome_buffer(win_chrome_cache_t *cc, int screen_w) {
 }
 
 static uint32_t frame_counter = 0;
+static uint32_t g_frame_dt_ms = 16;     /* son kareden beri gecen gercek sure */
+static uint32_t g_notify_end_ms = 0;
 static bool last_mouse_down = false;
 static int hovered_dock_icon = -1;
 
@@ -1387,6 +1390,10 @@ void opt_log_val(const char *msg, uint32_t val) {
     kserial_write("\n");
 }
 
+int gui_top_window_id(void) {
+    return (window_count > 0) ? z_order[window_count - 1] : -1;
+}
+
 void gui_dispatch_key(char ch, uint8_t scancode) {
     if (window_count <= 0) return;
 
@@ -1857,6 +1864,7 @@ static void get_startmenu_icon_ref(int idx, char *out_png, size_t out_png_sz, co
     if (k_streq(fp, "builtin:settings"))      { k_strlcpy(out_png, "settingsbig.png", out_png_sz); return; }
     if (k_streq(fp, "builtin:taskmanager"))   { k_strlcpy(out_png, "taskmanagerbig.png", out_png_sz); return; }
 	if (k_streq(fp, "builtin:sysinfo"))   { k_strlcpy(out_png, "sysinfobig.png", out_png_sz); return; }
+	if (k_streq(fp, "builtin:browser"))   { k_strlcpy(out_png, "browserbig.png", out_png_sz); return; }
 
     *out_bmp = g_start_menu_cache[idx].icon;
 }
@@ -1916,15 +1924,15 @@ static void render_start_menu_content(int menu_x, int menu_y, int menu_h, int co
 
         const char *label;
 
-        if (i == games_idx) {
+       if (i == games_idx) {
             fill_rounded_rect_alpha(icon_x, icon_y, GUI_LP_ICON_SIZE, GUI_LP_ICON_SIZE, 14,
                 g_games_submenu_open ? COLOR_ACCENT_BLUE : graphics_rgb(45, 45, 45), 255);
-            gui_draw_png("tetris.png", icon_x + 8, icon_y + 8);
+            gui_draw_png("game.png", icon_x, icon_y);
             label = "Oyunlar";
         } else if (i == power_idx) {
             fill_rounded_rect_alpha(icon_x, icon_y, GUI_LP_ICON_SIZE, GUI_LP_ICON_SIZE, 14,
                 g_power_submenu_open ? COLOR_ACCENT_RED : graphics_rgb(45, 45, 45), 255);
-            gui_draw_png("shutdown.png", icon_x + 8, icon_y + 8);
+            gui_draw_png("shutdownbig.png", icon_x, icon_y);
             label = "Güç";
         } else {
             char icon_png[32];
@@ -2056,12 +2064,14 @@ static void refresh_start_menu_cache(void) {
 void gui_notify(const char *text) {
     if (text == 0) return;
     k_strlcpy(g_notify_text, text, sizeof(g_notify_text));
-    g_notify_timer = GUI_NOTIFY_DURATION_FRAMES;
+    g_notify_timer = 1;
+    g_notify_end_ms = kclock_ms() + 3000u;
 }
 
 static void draw_notification(void) {
     if (g_notify_timer == 0) return;
-    g_notify_timer--;
+    int32_t notify_left = (int32_t)(g_notify_end_ms - kclock_ms());
+    if (notify_left <= 0) { g_notify_timer = 0; return; }
 
     int w = (int)graphics_width();
     int h = (int)graphics_height();
@@ -2076,8 +2086,8 @@ static void draw_notification(void) {
         box_y = h - 20 - box_h;
     }
 
-    uint8_t alpha = (g_notify_timer < GUI_NOTIFY_FADE_FRAMES)
-        ? (uint8_t)((g_notify_timer * 230) / GUI_NOTIFY_FADE_FRAMES)
+    uint8_t alpha = (notify_left < 500)
+        ? (uint8_t)((notify_left * 230) / 500)
         : 230;
 
     fill_rounded_rect_alpha(box_x, box_y, box_w, box_h, 8, COLOR_WIN_BG, alpha);
@@ -2166,7 +2176,7 @@ void gui_draw_textbox(gui_widget_t *tb, int win_x, int win_y) {
 
     ui_draw_text(disp_text, abs_x + 10, abs_y + (tb->h - 12) / 2, text_color, bg_color, 13.0f);
 
-    if (tb->is_focused && (frame_counter / 30) % 2 == 0) {
+    if (tb->is_focused && (kclock_ms() / 500) % 2 == 0) {
         int cursor_x = abs_x + 10 + ((int)k_strlen(tb->text) * 8);
         graphics_fill_rect(cursor_x, abs_y + 6, 2, tb->h - 12, COLOR_ACCENT_BLUE);
     }
@@ -2191,7 +2201,8 @@ static void draw_windows(int mouse_x, int mouse_y) {
          * SMOOTH DOCK SCALE & TRANSLATE ANIMASYONU
          * ------------------------------------------------------------------------- */
         if (extra->animating) {
-            extra->anim_progress += 12;
+            { int step = (int)((g_frame_dt_ms * 100u) / 150u); if (step < 1) step = 1;
+              extra->anim_progress += step; }
             if (extra->anim_progress >= 100) {
                 extra->anim_progress = 100;
                 extra->animating = false;
@@ -3203,6 +3214,14 @@ static void draw_snap_preview(void) {
 void gui_draw(void) {
     if (!graphics_available()) {
         return;
+    }
+    {
+        static uint32_t last_ms = 0;
+        uint32_t now_ms = kclock_ms();
+        uint32_t dt = now_ms - last_ms;
+        last_ms = now_ms;
+        if (dt > 100) dt = 100;
+        g_frame_dt_ms = dt;
     }
     draw_wallpaper();
     draw_statusbar();

@@ -389,6 +389,14 @@ void I_Error (char *error, ...)
     M_vsnprintf(msgbuf, sizeof(msgbuf), error, argptr);
     va_end(argptr);
 
+    /* KayaOS: hatayi seri porta yaz ve (kanca kuruluysa) oyunu sonlandirmadan don. */
+    {
+        extern void DG_FatalError(const char *msg);
+        already_quitting = false;
+        DG_FatalError(msgbuf);
+        already_quitting = true;
+    }
+
     // Shutdown. Here might be other errors.
 
     entry = exit_funcs;

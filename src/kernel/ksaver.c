@@ -2,6 +2,7 @@
 #include "kernel/graphics.h"
 #include "kernel/gui.h"
 #include "kernel/rtc.h"
+#include "kernel/kclock.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -16,8 +17,7 @@
 
 static bool     s_active = false;
 static bool     s_poked = true;      /* ilk karede "aktivite var" say */
-static uint32_t s_last_activity_s = 0;
-static uint32_t s_check_counter = 0;
+static uint32_t s_last_activity_ms = 0;
 
 static int      s_head[KS_MAX_COLS];
 static uint8_t  s_speed[KS_MAX_COLS];
@@ -27,10 +27,8 @@ static bool     s_inited = false;
 static uint32_t s_rng = 0x1234ABCDu;
 
 /* Gercek zaman (gui.c'deki TSC tabanli sayac) */
-extern uint32_t gui_now_ms(void);
 #define KS_STEP_MS 45u
 static uint32_t s_last_step_ms = 0;
-static uint32_t s_last_check_ms = 0;
 
 static uint32_t rnd(void) {
     s_rng ^= s_rng << 13;
@@ -88,7 +86,7 @@ static void ksaver_draw(void) {
     /* Kac adim ilerlenecek: kareye degil gercek zamana bagli */
     int steps = 0;
     {
-        uint32_t now_ms = gui_now_ms();
+        uint32_t now_ms = kclock_ms();
         if (s_last_step_ms == 0 || now_ms - s_last_step_ms > 1000u) s_last_step_ms = now_ms;
         while (now_ms - s_last_step_ms >= KS_STEP_MS && steps < 4) {
             s_last_step_ms += KS_STEP_MS;
@@ -140,8 +138,7 @@ static void ksaver_draw(void) {
 bool ksaver_frame(bool *left_click, bool *right_click) {
     if (s_poked) {
         s_poked = false;
-        s_last_activity_s = seconds_of_day();
-        s_check_counter = 0;
+        s_last_activity_ms = kclock_ms();
 
         if (s_active) {
             /* Uyanma: uyandiran tik/tus arkadaki pencereye gecmesin. */
@@ -153,15 +150,9 @@ bool ksaver_frame(bool *left_click, bool *right_click) {
     }
 
     if (!s_active) {
-        if (gui_now_ms() - s_last_check_ms >= 250u) {
-            s_last_check_ms = gui_now_ms();
-            s_check_counter = 0;
-            uint32_t now = seconds_of_day();
-            uint32_t idle = (now + 86400u - s_last_activity_s) % 86400u;
-            if (idle >= KSAVER_IDLE_SECONDS) {
-                s_active = true;
-                s_inited = false;   /* her aktivasyonda taze desen */
-            }
+        if ((uint32_t)(kclock_ms() - s_last_activity_ms) >= (uint32_t)KSAVER_IDLE_SECONDS * 1000u) {
+            s_active = true;
+            s_inited = false;   /* her aktivasyonda taze desen */
         }
         return false;
     }

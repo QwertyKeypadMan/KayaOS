@@ -62,7 +62,7 @@
 
 #include <inttypes.h>
 
-#if defined(__cplusplus) || defined(__bool_true_false_are_defined)
+#if 1 /* KayaOS: kernel stdbool.h __bool_true_false_are_defined tanimlamiyor -> boolean _Bool oluyordu, memset(-1) ile -O2'de bozuluyordu */
 
 //boolean is cast to int* in doom. so to keep size the same, make boolean an int.
 typedef unsigned int boolean;

@@ -166,6 +166,11 @@ static bool translate_scancode(uint8_t raw_scancode, char *out_char, uint8_t *ou
     return true;
 }
 
+/* Ham scancode kancasi (birakma olaylari ve 0xE0 oneki dahil) -- Doom gibi
+ * tus durumu isteyen uygulamalar icin. NULL = kapali. */
+static void (*s_raw_hook)(uint8_t raw) = 0;
+void keyboard_set_raw_hook(void (*cb)(uint8_t raw)) { s_raw_hook = cb; }
+
 /* GUI için hem karakteri hem de scancode'u okuyan güvenli döngüsel okuma */
 bool keyboard_try_read_event(char *out_char, uint8_t *out_scancode)
 {
@@ -180,6 +185,7 @@ bool keyboard_try_read_event(char *out_char, uint8_t *out_scancode)
     }
 
     uint8_t raw_scancode = inb(KEYBOARD_DATA_PORT);
+    if (s_raw_hook) s_raw_hook(raw_scancode);
     return translate_scancode(raw_scancode, out_char, out_scancode);
 }
 

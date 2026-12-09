@@ -121,7 +121,7 @@ R_InstallSpriteLump
 
 	if (sprtemp[frame].rotate == true)
 	    I_Error ("R_InitSprites: Sprite %s frame %c has rotations "
-		     "and a rot=0 lump", spritename, 'A'+frame);
+		     "and a rot=0 lump [%s] lump=%i name=%.8s hex=%02x%02x%02x%02x%02x%02x%02x%02x first=%i last=%i total=%i", spritename, 'A'+frame, "rot0-branch", lump, lumpinfo[lump].name, (unsigned char)lumpinfo[lump].name[0], (unsigned char)lumpinfo[lump].name[1], (unsigned char)lumpinfo[lump].name[2], (unsigned char)lumpinfo[lump].name[3], (unsigned char)lumpinfo[lump].name[4], (unsigned char)lumpinfo[lump].name[5], (unsigned char)lumpinfo[lump].name[6], (unsigned char)lumpinfo[lump].name[7], firstspritelump, lastspritelump, (int)numlumps);
 			
 	sprtemp[frame].rotate = false;
 	for (r=0 ; r<8 ; r++)
@@ -135,7 +135,7 @@ R_InstallSpriteLump
     // the lump is only used for one rotation
     if (sprtemp[frame].rotate == false)
 	I_Error ("R_InitSprites: Sprite %s frame %c has rotations "
-		 "and a rot=0 lump", spritename, 'A'+frame);
+		 "and a rot=0 lump [%s] lump=%i name=%.8s hex=%02x%02x%02x%02x%02x%02x%02x%02x first=%i last=%i total=%i", spritename, 'A'+frame, "rotN-branch", lump, lumpinfo[lump].name, (unsigned char)lumpinfo[lump].name[0], (unsigned char)lumpinfo[lump].name[1], (unsigned char)lumpinfo[lump].name[2], (unsigned char)lumpinfo[lump].name[3], (unsigned char)lumpinfo[lump].name[4], (unsigned char)lumpinfo[lump].name[5], (unsigned char)lumpinfo[lump].name[6], (unsigned char)lumpinfo[lump].name[7], firstspritelump, lastspritelump, (int)numlumps);
 		
     sprtemp[frame].rotate = true;
 

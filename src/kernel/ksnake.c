@@ -2,6 +2,7 @@
 #include "kernel/graphics.h"
 #include "kernel/keyboard.h"
 #include "kernel/kstring.h"
+#include "kernel/kclock.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -44,6 +45,7 @@ typedef struct {
     int high_score;
     
     uint32_t frame_count;
+    uint32_t last_step_ms;
     uint32_t speed_ticks;
     uint32_t rng_seed;
 } snake_game_t;
@@ -219,8 +221,12 @@ void snake_draw_cb(gui_window_t *win, int cx, int cy, int cw, int ch) {
     /* Frame Güncelleme */
     g_snake.frame_count++;
     g_snake.rng_seed += g_snake.frame_count;
-    if (g_snake.frame_count % g_snake.speed_ticks == 0) {
-        snake_update();
+    {
+        uint32_t now_ms = kclock_ms();
+        if (now_ms - g_snake.last_step_ms >= g_snake.speed_ticks * 16u) {
+            g_snake.last_step_ms = now_ms;
+            snake_update();
+        }
     }
 
     /* Catppuccin Renk Paleti */
@@ -266,7 +272,7 @@ void snake_draw_cb(gui_window_t *win, int cx, int cy, int cw, int ch) {
     graphics_fill_rect(fx, fy, CELL_SIZE - 4, CELL_SIZE - 4, food_col);
 
     /* Bonus Yemi Çiz (Yanıp Sönme Efekti) */
-    if (g_snake.bonus_active && ((g_snake.frame_count / 4) % 2 == 0)) {
+    if (g_snake.bonus_active && ((kclock_ms() / 64) % 2 == 0)) {
         int bfx = board_x + g_snake.bonus_food.x * CELL_SIZE + 1;
         int bfy = board_y + g_snake.bonus_food.y * CELL_SIZE + 1;
         graphics_fill_rect(bfx, bfy, CELL_SIZE - 2, CELL_SIZE - 2, bonus_col);

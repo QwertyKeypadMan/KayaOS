@@ -1,4 +1,5 @@
 #include "kernel/gui.h"
+#include "kernel/kclock.h"
 #include "kernel/graphics.h"
 #include "kernel/ramfs.h"
 #include "kernel/kstring.h"
@@ -679,7 +680,7 @@ static void kterm_on_key(int win_id, char ch, uint8_t scancode) {
     (void)scancode;
 
     /* Tuşa basıldığı an imleci görünür yap ve blink zamanlayıcısını sıfırla */
-    g_term.blink_timer = 0; 
+    g_term.blink_timer = kclock_ms();
 
     if (ch == '\n' || ch == '\r') {
         kterm_execute_command();
@@ -743,8 +744,7 @@ void kterm_draw_cb(gui_window_t *win, int cx, int cy, int cw, int ch) {
     }
 
     /* 4. Dinamik ve Yanıp Sönen İmleç (Blinking I-Beam Cursor) */
-    g_term.blink_timer++;
-    bool show_cursor = (g_term.blink_timer / 30) % 2 == 0;
+    bool show_cursor = ((kclock_ms() - g_term.blink_timer) / 500) % 2 == 0;
 
     if (show_cursor) {
         int cursor_x = input_x + (g_term.input_len * 8);
@@ -768,7 +768,7 @@ void kterm_open(void) {
     g_term.input_len = 0;
     g_term.input_buf[0] = '\0';
     g_term.current_dir_node = ramfs_root();
-    g_term.blink_timer = 0;
+    g_term.blink_timer = kclock_ms();
     g_run_depth = 0;
     k_strlcpy(g_term.cwd_path, "/", sizeof(g_term.cwd_path));
 

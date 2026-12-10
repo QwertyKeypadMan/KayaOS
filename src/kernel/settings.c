@@ -9,258 +9,219 @@ extern void gui_notify(const char *text);
 extern void gui_mark_dirty(int win_id);
 
 extern void gui_set_cursor(const char *bmp_path);
-extern void gui_set_wallpaper(const char *bmp_path);
 extern void gui_set_taskbar_position(int position);
 extern int  gui_get_taskbar_position(void);
 
-/* Yerel Yenileme (Dirty) Bayrağı */
-static bool s_is_dirty = true;
+/* Koyu Neo-Dark / Siyaha Yakın Mavi Tema Renkleri */
+#define SETTINGS_BG_MAIN        graphics_rgb(17, 19, 25)
+#define SETTINGS_BG_SIDEBAR     graphics_rgb(12, 14, 19)
+#define SETTINGS_CARD_BG        graphics_rgb(24, 27, 36)
+#define SETTINGS_CARD_HOVER     graphics_rgb(31, 36, 49)
+#define SETTINGS_CARD_SELECTED  graphics_rgb(18, 29, 48)
+#define SETTINGS_BORDER         graphics_rgb(42, 48, 64)
+#define SETTINGS_TEXT_MAIN      graphics_rgb(243, 244, 246)
+#define SETTINGS_TEXT_MUTED     graphics_rgb(148, 156, 172)
+#define SETTINGS_ACCENT_BLUE    graphics_rgb(29, 78, 137)
+#define SETTINGS_ACCENT_GLOW    graphics_rgb(43, 108, 176)
+#define SETTINGS_ACTIVE_TAB     graphics_rgb(20, 34, 58)
 
-/* Önbelleklenmiş Hover (Üstüne Gelme) Durumları */
+/* Yerleşim Sabitleri */
+#define SETTINGS_SIDEBAR_W      152
+#define SETTINGS_CARD_W         176
+#define SETTINGS_CARD_H         48
+#define SETTINGS_CARD_GAP       12
+
+/* Yerel Yenileme & Hover Durumları */
+static bool s_is_dirty = true;
 static int s_hover_tab    = -1;
 static int s_hover_cursor = -1;
-static int s_hover_wp     = -1;
 static int s_hover_tb     = -1;
 
-/* Dosya Yolları */
 static const char *s_cursor_paths[2] = {
     "cursorblack.png",
     "cursorwhite.png"
 };
 
-static const char *s_wallpaper_paths[3] = {
-    "wallpaper.bmp",
-    "wl2.bmp",
-    "wl3.bmp"
+static const char *s_cursor_labels[2] = {
+    "Siyah İmleç",
+    "Beyaz İmleç"
+};
+
+static const char *s_tb_labels[2] = {
+    "Üstte",
+    "Altta"
 };
 
 /* -------------------------------------------------------------------------- */
-/* ARAYÜZ ÇİZİMİ (Sadece Dirty Olduğunda Çağrılır)                           */
+/* YARDIMCI ÇİZİM FONKSİYONLARI                                              */
 /* -------------------------------------------------------------------------- */
-void settings_draw(gui_window_t *win, int cx, int cy, int cw, int ch) {
-    (void)win;
+static void draw_option_card(int x, int y, int w, int h,
+                             const char *label, const char *sublabel,
+                             bool selected, bool hovered) {
+    uint32_t bg = selected ? SETTINGS_CARD_SELECTED : (hovered ? SETTINGS_CARD_HOVER : SETTINGS_CARD_BG);
+    uint32_t border = selected ? SETTINGS_ACCENT_GLOW : (hovered ? SETTINGS_ACCENT_BLUE : SETTINGS_BORDER);
 
-    /* Çizim yapıldığı an dirty durumunu sıfırla */
-    s_is_dirty = false;
+    fill_rounded_rect_alpha(x, y, w, h, 8, bg, 255);
+    graphics_draw_rounded_rect(x, y, w, h, 8, border);
 
-    /* ---- RENK PALETİ ---- */
-    uint32_t bg_main       = graphics_rgb(23, 24, 29);
-    uint32_t sidebar_bg    = graphics_rgb(18, 19, 23);
-    uint32_t card_bg       = graphics_rgb(30, 32, 40);
-    uint32_t card_hover    = graphics_rgb(38, 41, 52);
-    uint32_t border_col    = graphics_rgb(50, 53, 64);
-    uint32_t text_col      = graphics_rgb(224, 227, 232);
-    uint32_t dim_text      = graphics_rgb(120, 126, 138);
-    uint32_t accent        = graphics_rgb(80, 150, 250);
-    uint32_t active_tab_bg = graphics_rgb(45, 92, 168);
-
-    /* 1. Arka Plan */
-    graphics_fill_rect(cx, cy, cw, ch, bg_main);
-
-    /* 2. Sol Bölme (Sidebar) */
-    int sidebar_w = 140;
-    graphics_fill_rect(cx, cy, sidebar_w, ch, sidebar_bg);
-    graphics_fill_rect(cx + sidebar_w - 1, cy, 1, ch, border_col);
-
-    ui_draw_text("Ayarlar", cx + 16, cy + 16, text_col, sidebar_bg, 15.0f);
-
-    /* Sidebar Sekmesi: Gorunum */
-    int tab_y = cy + 50;
-    bool tab_hover = (s_hover_tab == 0);
-    uint32_t tab_bg = (g_settings.current_tab == 0) ? active_tab_bg : (tab_hover ? card_hover : sidebar_bg);
-    
-    fill_rounded_rect_alpha(cx + 8, tab_y, sidebar_w - 16, 32, 6, tab_bg, 255);
-    ui_draw_text("Gorunum", cx + 20, tab_y + 8, graphics_rgb(255, 255, 255), tab_bg, 13.0f);
-
-    /* 3. Sağ İçerik Alanı */
-    int content_x = cx + sidebar_w + 20;
-    int content_y = cy + 20;
-
-    ui_draw_text("Görünüm Ayarları", content_x, content_y, text_col, bg_main, 16.0f);
-    
-    /* --- BÖLÜM 1: Fare İmleci Rengi --- */
-    int section1_y = content_y + 35;
-    ui_draw_text("Fare İmleçi", content_x, section1_y, dim_text, bg_main, 12.0f);
-
-    int card_w = 160;
-    int card_h = 42;
-    int cursor_cards_y = section1_y + 20;
-    const char *cursor_names[2] = { "Siyah", "Beyaz" };
-
-    for (int i = 0; i < 2; i++) {
-        int card_x = content_x + (i * (card_w + 12));
-        bool is_selected = (g_settings.selected_cursor == i);
-        bool hover = (s_hover_cursor == i);
-
-        uint32_t c_bg = is_selected ? graphics_rgb(35, 55, 90) : (hover ? card_hover : card_bg);
-        fill_rounded_rect_alpha(card_x, cursor_cards_y, card_w, card_h, 8, c_bg, 255);
-        graphics_draw_rounded_rect(card_x, cursor_cards_y, card_w, card_h, 8, is_selected ? accent : border_col);
-
-        fill_circle(card_x + 16, cursor_cards_y + (card_h / 2), 6, is_selected ? accent : border_col);
-        if (is_selected) {
-            fill_circle(card_x + 16, cursor_cards_y + (card_h / 2), 2, graphics_rgb(255, 255, 255));
-        }
-
-        ui_draw_text(cursor_names[i], card_x + 30, cursor_cards_y + 13, text_col, c_bg, 11.0f);
+    if (selected) {
+        graphics_fill_rect(x + 1, y + 6, 3, h - 12, SETTINGS_ACCENT_GLOW);
     }
 
-    /* --- BÖLÜM 2: Duvar Kağıdı Seçimi --- */
-    int section2_y = cursor_cards_y + card_h + 25;
-    ui_draw_text("Masaustu Duvar Kagidi", content_x, section2_y, dim_text, bg_main, 12.0f);
-
-    int wp_cards_y = section2_y + 20;
-    int wp_card_w = 110;
-    int wp_card_h = 60;
-    const char *wp_names[3] = { "wallpaper.png", "wl1.png", "wl2.png", "wallpaper.jpeg" };
-
-    for (int i = 0; i < 3; i++) {
-        int card_x = content_x + (i * (wp_card_w + 10));
-        bool is_selected = (g_settings.selected_wallpaper == i);
-        bool hover = (s_hover_wp == i);
-
-        uint32_t c_bg = is_selected ? graphics_rgb(35, 55, 90) : (hover ? card_hover : card_bg);
-        fill_rounded_rect_alpha(card_x, wp_cards_y, wp_card_w, wp_card_h, 8, c_bg, 255);
-        graphics_draw_rounded_rect(card_x, wp_cards_y, wp_card_w, wp_card_h, 8, is_selected ? accent : border_col);
-
-        graphics_fill_rect(card_x + 8, wp_cards_y + 8, wp_card_w - 16, 26, graphics_rgb(15, 16, 20));
-        fill_circle(card_x + (wp_card_w / 2), wp_cards_y + 21, 5, is_selected ? accent : dim_text);
-
-        ui_draw_text(wp_names[i], card_x + 10, wp_cards_y + 40, text_col, c_bg, 11.0f);
+    int radio_x = x + 18;
+    int radio_y = y + (h / 2);
+    fill_circle(radio_x, radio_y, 6, selected ? SETTINGS_ACCENT_GLOW : SETTINGS_BORDER);
+    if (selected) {
+        fill_circle(radio_x, radio_y, 2, SETTINGS_TEXT_MAIN);
     }
 
-    /* --- BÖLÜM 3: Görev Çubuğu Konumu --- */
-    int section3_y = wp_cards_y + wp_card_h + 25;
-    ui_draw_text("Görev Çubugu Konumu", content_x, section3_y, dim_text, bg_main, 12.0f);
-
-    int tb_cards_y = section3_y + 20;
-    int tb_card_w = 160;
-    int tb_card_h = 42;
-    const char *tb_names[2] = { "Üstte", "Altta" };
-    int current_tb_pos = gui_get_taskbar_position();
-
-    for (int i = 0; i < 2; i++) {
-        int card_x = content_x + (i * (tb_card_w + 12));
-        bool is_selected = (current_tb_pos == i);
-        bool hover = (s_hover_tb == i);
-
-        uint32_t c_bg = is_selected ? graphics_rgb(35, 55, 90) : (hover ? card_hover : card_bg);
-        fill_rounded_rect_alpha(card_x, tb_cards_y, tb_card_w, tb_card_h, 8, c_bg, 255);
-        graphics_draw_rounded_rect(card_x, tb_cards_y, tb_card_w, tb_card_h, 8, is_selected ? accent : border_col);
-
-        fill_circle(card_x + 16, tb_cards_y + (tb_card_h / 2), 6, is_selected ? accent : border_col);
-        if (is_selected) {
-            fill_circle(card_x + 16, tb_cards_y + (tb_card_h / 2), 2, graphics_rgb(255, 255, 255));
-        }
-
-        ui_draw_text(tb_names[i], card_x + 30, tb_cards_y + 13, text_col, c_bg, 11.0f);
+    if (sublabel) {
+        ui_draw_text(label, x + 34, y + 9, SETTINGS_TEXT_MAIN, bg, 12.0f);
+        ui_draw_text(sublabel, x + 34, y + 25, SETTINGS_TEXT_MUTED, bg, 10.0f);
+    } else {
+        ui_draw_text(label, x + 34, y + ((h - 12) / 2), SETTINGS_TEXT_MAIN, bg, 12.0f);
     }
 }
 
 /* -------------------------------------------------------------------------- */
-/* ETKİLEŞİM VE OLAYLAR (Dirty Kontrolü Burada Yapılır)                     */
+/* ARAYÜZ ÇİZİMİ                                                              */
+/* -------------------------------------------------------------------------- */
+void settings_draw(gui_window_t *win, int cx, int cy, int cw, int ch) {
+    (void)win;
+    s_is_dirty = false;
+
+    /* 1. Ana Pencere Arka Planı */
+    graphics_fill_rect(cx, cy, cw, ch, SETTINGS_BG_MAIN);
+
+    /* 2. Sol Menü (Sidebar) */
+    graphics_fill_rect(cx, cy, SETTINGS_SIDEBAR_W, ch, SETTINGS_BG_SIDEBAR);
+    graphics_fill_rect(cx + SETTINGS_SIDEBAR_W - 1, cy, 1, ch, SETTINGS_BORDER);
+
+    ui_draw_text_bold("Ayarlar", cx + 18, cy + 18, SETTINGS_TEXT_MAIN, SETTINGS_BG_SIDEBAR, 15.0f);
+    ui_draw_text("KayaOS GUI", cx + 18, cy + 38, SETTINGS_TEXT_MUTED, SETTINGS_BG_SIDEBAR, 10.0f);
+
+    int tab_y = cy + 68;
+    bool tab_hover = (s_hover_tab == 0);
+    uint32_t tab_bg = (g_settings.current_tab == 0)
+        ? SETTINGS_ACTIVE_TAB
+        : (tab_hover ? SETTINGS_CARD_HOVER : SETTINGS_BG_SIDEBAR);
+
+    fill_rounded_rect_alpha(cx + 10, tab_y, SETTINGS_SIDEBAR_W - 20, 34, 7, tab_bg, 255);
+    if (g_settings.current_tab == 0) {
+        graphics_fill_rect(cx + 10, tab_y + 7, 3, 20, SETTINGS_ACCENT_GLOW);
+    }
+    ui_draw_text("Görünüm", cx + 22, tab_y + 10, SETTINGS_TEXT_MAIN, tab_bg, 12.0f);
+
+    /* 3. Sağ İçerik Alanı */
+    int content_x = cx + SETTINGS_SIDEBAR_W + 24;
+    int content_y = cy + 20;
+    int content_w = cw - SETTINGS_SIDEBAR_W - 48;
+
+    ui_draw_text_bold("Görünüm", content_x, content_y, SETTINGS_TEXT_MAIN, SETTINGS_BG_MAIN, 16.0f);
+    ui_draw_text("İmleç ve görev çubuğu tercihlerini yönetin",
+                 content_x, content_y + 22, SETTINGS_TEXT_MUTED, SETTINGS_BG_MAIN, 11.0f);
+
+    graphics_fill_rect(content_x, content_y + 44, content_w, 1, SETTINGS_BORDER);
+
+    /* --- Bölüm 1: Fare İmleci --- */
+    int sec1_y = content_y + 58;
+    ui_draw_text_bold("FARE İMLECİ", content_x, sec1_y, SETTINGS_TEXT_MUTED, SETTINGS_BG_MAIN, 10.0f);
+
+    int cursor_y = sec1_y + 20;
+    const char *cursor_subs[2] = { "Koyu tema uyumu", "Açık kontrast" };
+
+    for (int i = 0; i < 2; i++) {
+        int card_x = content_x + (i * (SETTINGS_CARD_W + SETTINGS_CARD_GAP));
+        draw_option_card(card_x, cursor_y, SETTINGS_CARD_W, SETTINGS_CARD_H,
+                         s_cursor_labels[i], cursor_subs[i],
+                         g_settings.selected_cursor == i, s_hover_cursor == i);
+    }
+
+    /* --- Bölüm 2: Görev Çubuğu Konumu --- */
+    int sec2_y = cursor_y + SETTINGS_CARD_H + 28;
+    ui_draw_text_bold("GÖREV ÇUBUĞU KONUMU", content_x, sec2_y, SETTINGS_TEXT_MUTED, SETTINGS_BG_MAIN, 10.0f);
+
+    int tb_y = sec2_y + 20;
+    int current_tb_pos = gui_get_taskbar_position();
+    const char *tb_subs[2] = { "Ekran üst kenarı", "Ekran alt kenarı" };
+
+    for (int i = 0; i < 2; i++) {
+        int card_x = content_x + (i * (SETTINGS_CARD_W + SETTINGS_CARD_GAP));
+        draw_option_card(card_x, tb_y, SETTINGS_CARD_W, SETTINGS_CARD_H,
+                         s_tb_labels[i], tb_subs[i],
+                         current_tb_pos == i, s_hover_tb == i);
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* ETKİLEŞİM VE OLAYLAR                                                       */
 /* -------------------------------------------------------------------------- */
 void settings_handle_mouse(int win_id, int mouse_x, int mouse_y, uint8_t buttons) {
     if (win_id != g_settings.win_id) return;
 
-    int sidebar_w = 140;
-    int content_x = sidebar_w + 20;
+    int content_x = SETTINGS_SIDEBAR_W + 24;
+    int cursor_y  = 20 + 58 + 20;
+    int tb_y      = cursor_y + SETTINGS_CARD_H + 28 + 20;
 
     int new_hover_tab    = -1;
     int new_hover_cursor = -1;
-    int new_hover_wp     = -1;
     int new_hover_tb     = -1;
 
-    /* 1. Sidebar Tab Hover */
-    if (mouse_x >= 8 && mouse_x < sidebar_w - 8 && mouse_y >= 50 && mouse_y < 82) {
+    if (mouse_x >= 10 && mouse_x < SETTINGS_SIDEBAR_W - 10 && mouse_y >= 68 && mouse_y < 102) {
         new_hover_tab = 0;
     }
 
-    /* 2. Cursor Cards Hover */
-    int cursor_cards_y = 75;
-    int card_w = 160;
-    int card_h = 42;
-    if (mouse_y >= cursor_cards_y && mouse_y < cursor_cards_y + card_h) {
+    if (mouse_y >= cursor_y && mouse_y < cursor_y + SETTINGS_CARD_H) {
         for (int i = 0; i < 2; i++) {
-            int card_x = content_x + (i * (card_w + 12));
-            if (mouse_x >= card_x && mouse_x < card_x + card_w) {
+            int card_x = content_x + (i * (SETTINGS_CARD_W + SETTINGS_CARD_GAP));
+            if (mouse_x >= card_x && mouse_x < card_x + SETTINGS_CARD_W) {
                 new_hover_cursor = i;
                 break;
             }
         }
     }
 
-    /* 3. Wallpaper Cards Hover */
-    int wp_cards_y = 182;
-    int wp_card_w = 110;
-    int wp_card_h = 60;
-    if (mouse_y >= wp_cards_y && mouse_y < wp_cards_y + wp_card_h) {
-        for (int i = 0; i < 3; i++) {
-            int card_x = content_x + (i * (wp_card_w + 10));
-            if (mouse_x >= card_x && mouse_x < card_x + wp_card_w) {
-                new_hover_wp = i;
-                break;
-            }
-        }
-    }
-
-    /* 4. Taskbar Position Hover */
-    int tb_cards_y = 267;
-    int tb_card_w = 160;
-    int tb_card_h = 42;
-    if (mouse_y >= tb_cards_y && mouse_y < tb_cards_y + tb_card_h) {
+    if (mouse_y >= tb_y && mouse_y < tb_y + SETTINGS_CARD_H) {
         for (int i = 0; i < 2; i++) {
-            int card_x = content_x + (i * (tb_card_w + 12));
-            if (mouse_x >= card_x && mouse_x < card_x + tb_card_w) {
+            int card_x = content_x + (i * (SETTINGS_CARD_W + SETTINGS_CARD_GAP));
+            if (mouse_x >= card_x && mouse_x < card_x + SETTINGS_CARD_W) {
                 new_hover_tb = i;
                 break;
             }
         }
     }
 
-    /* Hover durumu değiştiyse DIRTY yap */
-    if (new_hover_tab != s_hover_tab || new_hover_cursor != s_hover_cursor ||
-        new_hover_wp != s_hover_wp || new_hover_tb != s_hover_tb) {
-        
+    if (new_hover_tab != s_hover_tab ||
+        new_hover_cursor != s_hover_cursor ||
+        new_hover_tb != s_hover_tb) {
         s_hover_tab    = new_hover_tab;
         s_hover_cursor = new_hover_cursor;
-        s_hover_wp     = new_hover_wp;
         s_hover_tb     = new_hover_tb;
-        
-        s_is_dirty = true;
+        s_is_dirty     = true;
     }
 
-    /* TIKLAMA İŞLEMLERİ */
     if (buttons & 0x01) {
         if (new_hover_cursor != -1 && g_settings.selected_cursor != new_hover_cursor) {
             g_settings.selected_cursor = new_hover_cursor;
             gui_set_cursor(s_cursor_paths[new_hover_cursor]);
-            gui_notify("Imleç değiştirildi.");
+            gui_notify("İmleç güncellendi.");
             s_is_dirty = true;
-        } 
-        else if (new_hover_wp != -1 && g_settings.selected_wallpaper != new_hover_wp) {
-            g_settings.selected_wallpaper = new_hover_wp;
-            gui_set_wallpaper(s_wallpaper_paths[new_hover_wp]);
-            gui_notify("Duvar kağıdı değiştirildi.");
-            s_is_dirty = true;
-        } 
-        else if (new_hover_tb != -1 && gui_get_taskbar_position() != new_hover_tb) {
+        } else if (new_hover_tb != -1 && gui_get_taskbar_position() != new_hover_tb) {
             gui_set_taskbar_position(new_hover_tb);
-            gui_notify(new_hover_tb == 0 ? "Görev çubugu ustte." : "Görev çubugu altta.");
+            gui_notify(new_hover_tb == 0 ? "Görev çubuğu üstte." : "Görev çubuğu altta.");
             s_is_dirty = true;
         }
     }
-
 }
 
 /* -------------------------------------------------------------------------- */
-/* LIFECYCLE MANAGEMENT                                                       */
+/* YAŞAM DÖNGÜSÜ                                                             */
 /* -------------------------------------------------------------------------- */
 static void settings_on_close(int win_id) {
     (void)win_id;
     g_settings.active = false;
     s_hover_tab    = -1;
     s_hover_cursor = -1;
-    s_hover_wp     = -1;
     s_hover_tb     = -1;
 }
 
@@ -270,7 +231,7 @@ void settings_open(void) {
     g_settings.current_tab = 0;
     s_is_dirty = true;
 
-    int win = opa_window_create("Ayarlar", 540, 400, (void*)settings_draw);
+    int win = opa_window_create("Ayarlar", 560, 340, (void *)settings_draw);
     if (win < 0) return;
 
     g_settings.win_id = win;
@@ -285,24 +246,4 @@ void settings_close(void) {
         close_window(g_settings.win_id);
         g_settings.active = false;
     }
-}
-
-static settings_state_t g_settings;
-// ... (senin yazdığın ayarlar çizim ve mouse fonksiyonlarının tamamı) ...
-
-/* ELF Başlangıç Noktası */
-int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
-
-    // Ayarlar penceremi aç
-    settings_open();
-
-    // Event Loop (Pencere açık olduğu sürece çalışır)
-    while (g_settings.active) {
-        // Kernel'dan klavye/fare etkileşimlerini dinle
-        // yield veya sys_wait_event ile işlemciyi dinlenmeye bırakabilirsin
-    }
-
-    return 0;
 }

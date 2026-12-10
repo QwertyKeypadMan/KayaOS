@@ -50,6 +50,18 @@ void kayaos_ft_draw_text( int font_handle,
                            uint32_t foreground, uint32_t background,
                            float font_size );
 
+/* Metnin gercek piksel genisligi (ortalamak icin). Cok satirda en genis satir. */
+int kayaos_ft_text_width( int font_handle, const char *text, float font_size );
+
+/* Metnin gercek piksel genisligi (ortalamak icin). Cok satirda en genis satir. */
+int kayaos_ft_text_width( int font_handle, const char *text, float font_size );
+
+/* Metnin gercek piksel genisligi (ortalamak icin). Cok satirda en genis satir. */
+int kayaos_ft_text_width( int font_handle, const char *text, float font_size );
+
+/* Metnin gercek piksel genisligi (ortalamak icin). Cok satirda en genis satir. */
+int kayaos_ft_text_width( int font_handle, const char *text, float font_size );
+
 /* Onbellek/bellek durumunu terminal'e yazdirmak icin (mem komutuna
  * benzer, teshis amacli). */
 void kayaos_ft_debug_stats( void );

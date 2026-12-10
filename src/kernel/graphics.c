@@ -1395,6 +1395,33 @@ bool is_inside_rounded_rect(int px, int py, int x, int y, int w, int h, int r) {
 
 #define graphics_argb(a, r, g, b) (((uint32_t)(a) << 24) | ((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b))
 
+/* Alt-piksel (LCD) metin icin: GERCEK hedef pikseli okuyup kanal basina karistirir.
+ * (Eskiden cagirandan gelen sabit arka plan rengi kullaniliyordu -> komsu glif kenarlari
+ * birbirini eziyor, gradyan/cam uzerinde leke birakiyordu.) */
+void graphics_blend_pixel_lcd(int x, int y, uint32_t fg, uint8_t cov_r, uint8_t cov_g, uint8_t cov_b) {
+    if (!fb_ready || x < clip_x0 || x >= clip_x1 || y < clip_y0 || y >= clip_y1) {
+        return;
+    }
+
+    uint8_t *target = backbuffer_enabled ? back_buffer : framebuffer;
+    uint32_t bypp = fb_bpp / 8;
+    uint8_t *p = target + (uint32_t)y * fb_pitch + (uint32_t)x * bypp;
+
+    uint32_t d = unpack_color(read_native_pixel(p));
+    uint32_t dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
+    uint32_t fr = (fg >> 16) & 0xFF, fgg = (fg >> 8) & 0xFF, fbb = fg & 0xFF;
+
+    uint32_t r = (dr * (255u - cov_r) + fr  * cov_r + 127u) / 255u;
+    uint32_t g = (dg * (255u - cov_g) + fgg * cov_g + 127u) / 255u;
+    uint32_t b = (db * (255u - cov_b) + fbb * cov_b + 127u) / 255u;
+
+    write_native_pixel(p, pack_color((r << 16) | (g << 8) | b));
+
+    if (backbuffer_enabled) {
+        mark_dirty(x, y, x + 1, y + 1);
+    }
+}
+
 void graphics_draw_pixel_alpha(int x, int y, uint32_t src_color) {
     if (!fb_ready || x < clip_x0 || x >= clip_x1 || y < clip_y0 || y >= clip_y1) {
         return;

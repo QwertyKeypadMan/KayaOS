@@ -53,7 +53,8 @@ void kserial_write_dec(uint32_t value);
 void graphics_set_antialiasing(bool on); 
 bool graphics_get_antialiasing(void); 
 void graphics_stroke_rounded_rect(int x,int y,int w,int h,int r,int t,uint32_t color,uint8_t alpha);
-void graphics_draw_shadow(...);
+void graphics_draw_shadow(int x, int y, int w, int h, int radius, int blur,
+                          int offset_y, uint8_t alpha);
 void graphics_invalidate_present(void);
 void graphics_mark_dirty_rect(int x,int y,int w,int h);
 void graphics_get_present_stats(uint32_t*,uint32_t*,uint32_t*,uint32_t*);

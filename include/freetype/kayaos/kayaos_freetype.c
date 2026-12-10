@@ -3,6 +3,23 @@
  * ------------------
  * FreeType'i KayaOS'un framebuffer/graphics.c motoruna baglayan yapistirici
  * katman. Subpixel (LCD ClearType) destekli glif haritalama yapisi.
+ *
+ * DUZELTMELER (harfler birbirine giriyor / lekeleniyor):
+ *  1) Ilerleme (advance) artik 26.6 sabit noktada BIRIKTIRILIR. Eskiden her
+ *     glifin advance'i (>>6) ile asagi yuvarlaniyordu; FT_LOAD_NO_HINTING ile
+ *     gercek advance kesirli oldugundan harfler giderek sikisiyor, birbirine
+ *     giriyordu.
+ *  2) Glif konumu 1/3 piksel (LCD alt-piksel) hassasiyetinde: kesirli kalem
+ *     konumu, onbellekteki LCD kaplamasini 0/1/2 alt-piksel kaydirarak uygulanir
+ *     (yeniden rasterize gerekmez) -> duzgun ve esit harf araligi.
+ *  3) Karistirma artik GERCEK hedef pikselle yapilir (graphics_blend_pixel_lcd).
+ *     Eskiden cagirandan gelen sabit "background" rengiyle karistiriliyordu:
+ *     komsu glifleri ortusen kenar pikselleri birbirini eziyor, gradyan/cam
+ *     uzerinde ise renkli lekeler birakiyordu.
+ *  4) Yuz basina boyut onbellegi 6 -> 16 (dolunca metin SESSIZCE cizilmiyordu);
+ *     dolarsa en eski slot yeniden kullanilir. Kesirli boyutlar (11.5 gibi)
+ *     FT_Set_Char_Size ile desteklenir (eskiden 11'e kirpiliyordu).
+ *  5) kayaos_ft_text_width(): gercek metin genisligi (ortalama icin).
  */
 
 #include "kayaos_freetype.h"
@@ -16,16 +33,18 @@ extern bool     graphics_available( void );
 extern void     graphics_draw_pixel( int x, int y, uint32_t color );
 extern uint32_t graphics_rgb( uint8_t r, uint8_t g, uint8_t b );
 extern void    *k_malloc( size_t size );
+extern void     graphics_blend_pixel_lcd( int x, int y, uint32_t fg,
+                                           uint8_t cov_r, uint8_t cov_g, uint8_t cov_b );
 
 #define KFT_MAX_FACES        4
-#define KFT_MAX_SIZE_SLOTS   6     /* Yuz basina en fazla farkli font boyutu */
+#define KFT_MAX_SIZE_SLOTS   16    /* Yuz basina en fazla farkli font boyutu */
 #define KFT_GLYPH_CACHE_N    384   /* U+0000..U+017F: ASCII + Latin-1 + Latin Ext-A (Turkce dahil) */
 
 typedef struct {
     bool     valid;
     int16_t  width, height;   /* bitmap boyutu (0 ise bosluk/gorunmez glif) */
     int16_t  bearing_x, bearing_y;
-    int16_t  advance;         /* 1/1 piksel (zaten yuvarlanmis) */
+    int32_t  advance26;       /* 26.6 sabit nokta (yuvarlanMAMIS) */
     uint8_t *coverage;        /* width*height*3 byte (RGB LCD kaplamasi). k_malloc ile kalici. */
 } kft_glyph_t;
 
@@ -39,6 +58,7 @@ typedef struct {
     bool             used;
     FT_Face          face;
     kft_size_slot_t  slots[KFT_MAX_SIZE_SLOTS];
+    unsigned         evict_next;
 } kft_face_slot_t;
 
 static FT_Library      s_library;
@@ -83,10 +103,19 @@ int kayaos_ft_load_font_from_memory( const uint8_t *ttf_buffer, size_t buffer_si
 
     s_faces[slot].used = true;
     s_faces[slot].face = face;
+    s_faces[slot].evict_next = 0;
     for ( int i = 0; i < KFT_MAX_SIZE_SLOTS; i++ )
         s_faces[slot].slots[i].used = false;
 
     return slot;
+}
+
+static void reset_size_slot( kft_size_slot_t *s, float font_size )
+{
+    s->used = true;
+    s->font_size = font_size;
+    for ( int g = 0; g < KFT_GLYPH_CACHE_N; g++ )
+        s->glyphs[g].valid = false;
 }
 
 static kft_size_slot_t *get_size_slot( kft_face_slot_t *fs, float font_size )
@@ -97,14 +126,22 @@ static kft_size_slot_t *get_size_slot( kft_face_slot_t *fs, float font_size )
     }
     for ( int i = 0; i < KFT_MAX_SIZE_SLOTS; i++ ) {
         if ( !fs->slots[i].used ) {
-            fs->slots[i].used = true;
-            fs->slots[i].font_size = font_size;
-            for ( int g = 0; g < KFT_GLYPH_CACHE_N; g++ )
-                fs->slots[i].glyphs[g].valid = false;
+            reset_size_slot( &fs->slots[i], font_size );
             return &fs->slots[i];
         }
     }
-    return 0; /* KFT_MAX_SIZE_SLOTS doldu */
+    /* Hepsi dolu: en eski slotu yeniden kullan (metni sessizce atlamaktan iyidir). */
+    kft_size_slot_t *victim = &fs->slots[fs->evict_next % KFT_MAX_SIZE_SLOTS];
+    fs->evict_next++;
+    reset_size_slot( victim, font_size );
+    return victim;
+}
+
+/* Yuzun boyutunu kesirli piksel olarak ayarlar (72 dpi => 1pt = 1px). */
+static void set_face_size( FT_Face face, float font_size )
+{
+    FT_F26Dot6 sz = (FT_F26Dot6)( font_size * 64.0f + 0.5f );
+    FT_Set_Char_Size( face, 0, sz, 72, 72 );
 }
 
 /* UTF-8 dizisinden bir sonraki codepoint'i okur, *i'yi ilerletir.
@@ -135,7 +172,8 @@ static uint32_t kft_utf8_next( const char *s, size_t *i )
 }
 
 /* Bir codepoint'i rasterize edip (gerekirse) onbellege yazar.
- * Onbellek araligi disindaki codepoint'ler '?' olarak cizilir. */
+ * Onbellek araligi disindaki codepoint'ler '?' olarak cizilir.
+ * NOT: face boyutu cagirandan once set_face_size() ile ayarlanmis olmali. */
 static kft_glyph_t *rasterize_glyph( kft_face_slot_t *fs, kft_size_slot_t *slot,
                                       FT_Face face, uint32_t cp )
 {
@@ -150,20 +188,22 @@ static kft_glyph_t *rasterize_glyph( kft_face_slot_t *fs, kft_size_slot_t *slot,
 
     (void)fs;
 
-    /* 1. Glifi Vektör Olarak Yükle */
+    /* 1. Glifi Vektor Olarak Yukle */
     if ( FT_Load_Char( face, (FT_ULong)cp, FT_LOAD_NO_HINTING ) != 0 ) {
         g->valid = true;
         g->width = g->height = 0;
-        g->advance = 0;
+        g->advance26 = 0;
         g->coverage = 0;
         return g;
     }
+
+    /* Advance'i render'dan ONCE al (26.6, yuvarlanmamis). */
+    g->advance26 = (int32_t)face->glyph->advance.x;
 
     /* 2. LCD (Subpixel) Modunda Rasterize Et */
     if ( FT_Render_Glyph( face->glyph, FT_RENDER_MODE_LCD ) != 0 ) {
         g->valid = true;
         g->width = g->height = 0;
-        g->advance = 0;
         g->coverage = 0;
         return g;
     }
@@ -172,11 +212,10 @@ static kft_glyph_t *rasterize_glyph( kft_face_slot_t *fs, kft_size_slot_t *slot,
     FT_Bitmap   *bmp = &slot_ft->bitmap;
 
     /* LCD modunda bmp->width, 3 * gercek_genislik'tir! */
-    g->width     = (int16_t)(bmp->width / 3); 
+    g->width     = (int16_t)(bmp->width / 3);
     g->height    = (int16_t)bmp->rows;
     g->bearing_x = (int16_t)slot_ft->bitmap_left;
     g->bearing_y = (int16_t)slot_ft->bitmap_top;
-    g->advance   = (int16_t)( slot_ft->advance.x >> 6 );
 
     if ( g->width > 0 && g->height > 0 ) {
         /* Her piksel icin 3 byte (R_cov, G_cov, B_cov) sakliyoruz */
@@ -187,7 +226,7 @@ static kft_glyph_t *rasterize_glyph( kft_face_slot_t *fs, kft_size_slot_t *slot,
                 const uint8_t *src = bmp->buffer + (ptrdiff_t)row * bmp->pitch;
                 if ( bmp->pitch < 0 )
                     src = bmp->buffer + (ptrdiff_t)( g->height - 1 - row ) * ( -bmp->pitch );
-                
+
                 uint8_t *dst = g->coverage + (size_t)row * ((size_t)g->width * 3);
                 for ( int col = 0; col < g->width * 3; col++ )
                     dst[col] = src[col];
@@ -205,28 +244,7 @@ static kft_glyph_t *rasterize_glyph( kft_face_slot_t *fs, kft_size_slot_t *slot,
 }
 
 /* =========================================================================
- * 1. Bagimsiz Global Blend Fonksiyonu (Subpixel RGB)
- * ========================================================================= */
-static uint32_t blend_subpixel( uint32_t background, uint32_t foreground, 
-                                 uint8_t cov_r, uint8_t cov_g, uint8_t cov_b )
-{
-    uint8_t bg_r = (uint8_t)( ( background >> 16 ) & 0xFF );
-    uint8_t bg_g = (uint8_t)( ( background >> 8 ) & 0xFF );
-    uint8_t bg_b = (uint8_t)( background & 0xFF );
-    
-    uint8_t fg_r = (uint8_t)( ( foreground >> 16 ) & 0xFF );
-    uint8_t fg_g = (uint8_t)( ( foreground >> 8 ) & 0xFF );
-    uint8_t fg_b = (uint8_t)( foreground & 0xFF );
-
-    uint8_t r = (uint8_t)( ( bg_r * ( 255 - cov_r ) + fg_r * cov_r ) / 255 );
-    uint8_t g = (uint8_t)( ( bg_g * ( 255 - cov_g ) + fg_g * cov_g ) / 255 );
-    uint8_t b = (uint8_t)( ( bg_b * ( 255 - cov_b ) + fg_b * cov_b ) / 255 );
-
-    return graphics_rgb( r, g, b );
-}
-
-/* =========================================================================
- * 2. Ana Cizim Fonksiyonu
+ * Ana Cizim Fonksiyonu
  * ========================================================================= */
 void kayaos_ft_draw_text( int font_handle,
                            const char *text,
@@ -234,6 +252,8 @@ void kayaos_ft_draw_text( int font_handle,
                            uint32_t foreground, uint32_t background,
                            float font_size )
 {
+    (void)background; /* artik gercek hedef piksel okunuyor */
+
     if ( !s_ready || !graphics_available() || text == 0 )
         return;
     if ( font_handle < 0 || font_handle >= KFT_MAX_FACES || !s_faces[font_handle].used )
@@ -248,48 +268,88 @@ void kayaos_ft_draw_text( int font_handle,
     if ( slot == 0 )
         return;
 
-    FT_Set_Pixel_Sizes( face, 0, (FT_UInt)font_size );
+    set_face_size( face, font_size );
 
-    int ascent = (int)( ( (float)face->size->metrics.ascender ) / 64.0f );
+    int line_h   = (int)( ( face->size->metrics.height + 32 ) >> 6 );
+    int ascent   = (int)( ( face->size->metrics.ascender + 32 ) >> 6 );
     int baseline = y + ascent;
-    int cursor_x = x;
+    int32_t pen26 = (int32_t)x << 6;
 
     for ( size_t i = 0; text[i] != '\0'; ) {
         uint32_t ch = kft_utf8_next( text, &i );
 
         if ( ch == '\n' ) {
-            cursor_x = x;
-            baseline += (int)( ( (float)face->size->metrics.height ) / 64.0f );
+            pen26 = (int32_t)x << 6;
+            baseline += line_h;
             continue;
         }
 
         kft_glyph_t *g = rasterize_glyph( fs, slot, face, ch );
 
         if ( g->width > 0 && g->height > 0 && g->coverage != 0 ) {
-            int draw_x0 = cursor_x + g->bearing_x;
+            /* Kalem konumunu 1/3 piksel (alt-piksel) hassasiyetine yuvarla. */
+            int pen_px = pen26 >> 6;
+            int sub    = (int)( ( (pen26 & 63) * 3 + 32 ) >> 6 );   /* 0..3 */
+            if ( sub == 3 ) { sub = 0; pen_px++; }
+
+            int draw_x0 = pen_px + g->bearing_x;
             int draw_y0 = baseline - g->bearing_y;
+            int stride  = g->width * 3;
+
+            /* sub kadar alt-piksel saga kaydirilmis kaplama: cikis genisligi width + (sub ? 1 : 0) */
+            int out_w = g->width + ( sub ? 1 : 0 );
 
             for ( int row = 0; row < g->height; row++ ) {
-                size_t row_offset = (size_t)row * ((size_t)g->width * 3);
+                const uint8_t *src = g->coverage + (size_t)row * (size_t)stride;
 
-                for ( int col = 0; col < g->width; col++ ) {
-                    size_t idx = row_offset + ((size_t)col * 3);
-                    
-                    uint8_t cov_r = g->coverage[idx + 0];
-                    uint8_t cov_g = g->coverage[idx + 1];
-                    uint8_t cov_b = g->coverage[idx + 2];
-
-                    if ( cov_r == 0 && cov_g == 0 && cov_b == 0 )
+                for ( int col = 0; col < out_w; col++ ) {
+                    uint8_t cov[3];
+                    for ( int c = 0; c < 3; c++ ) {
+                        int si = col * 3 + c - sub;
+                        cov[c] = ( si >= 0 && si < stride ) ? src[si] : 0;
+                    }
+                    if ( cov[0] == 0 && cov[1] == 0 && cov[2] == 0 )
                         continue;
 
-                    uint32_t final_color = blend_subpixel( background, foreground, cov_r, cov_g, cov_b );
-                    graphics_draw_pixel( draw_x0 + col, draw_y0 + row, final_color );
+                    graphics_blend_pixel_lcd( draw_x0 + col, draw_y0 + row, foreground,
+                                              cov[0], cov[1], cov[2] );
                 }
             }
         }
 
-        cursor_x += g->advance;
+        pen26 += g->advance26;
     }
+}
+
+/* Gercek metin genisligi (piksel). Birden cok satirda en genis satir. */
+int kayaos_ft_text_width( int font_handle, const char *text, float font_size )
+{
+    if ( !s_ready || text == 0 || font_size <= 0.0f )
+        return 0;
+    if ( font_handle < 0 || font_handle >= KFT_MAX_FACES || !s_faces[font_handle].used )
+        return 0;
+
+    kft_face_slot_t *fs = &s_faces[font_handle];
+    FT_Face face = fs->face;
+    kft_size_slot_t *slot = get_size_slot( fs, font_size );
+    if ( slot == 0 )
+        return 0;
+
+    set_face_size( face, font_size );
+
+    int32_t pen26 = 0, best26 = 0;
+    for ( size_t i = 0; text[i] != '\0'; ) {
+        uint32_t ch = kft_utf8_next( text, &i );
+        if ( ch == '\n' ) {
+            if ( pen26 > best26 ) best26 = pen26;
+            pen26 = 0;
+            continue;
+        }
+        kft_glyph_t *g = rasterize_glyph( fs, slot, face, ch );
+        pen26 += g->advance26;
+    }
+    if ( pen26 > best26 ) best26 = pen26;
+    return (int)( ( best26 + 32 ) >> 6 );
 }
 
 void kayaos_ft_debug_stats( void )

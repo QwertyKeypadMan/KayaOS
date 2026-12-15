@@ -32,6 +32,7 @@ void graphics_mark_dirty(int x0, int y0, int x1, int y1);
 /* İlkel Çizim API'leri */
 void graphics_draw_pixel(int x, int y, uint32_t color);
 void graphics_fill_rect(int x, int y, int width, int height, uint32_t color);
+void graphics_blit_rgb(int x, int y, int w, int h, const uint32_t *pixels);
 void graphics_draw_rect(int x, int y, int width, int height, uint32_t color);
 void graphics_draw_rounded_rect(int x, int y, int w, int h, int r, uint32_t color);
 void graphics_draw_line(int x0, int y0, int x1, int y1, uint32_t color);

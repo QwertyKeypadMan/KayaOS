@@ -51,6 +51,7 @@ typedef struct gui_window {
     int drag_off_x, drag_off_y;
     bool is_app;
     gui_draw_cb_t draw_cb;
+    void *user_data;            /* Uygulama/katman ozel verisi (kwin slotu) */
 
     /* Serbest yeniden boyutlandirma (kenardan surukleme) durumu */
     bool resizing;
@@ -146,6 +147,10 @@ void ui_draw_text_bold(const char *text, int x, int y,
                         uint32_t foreground, uint32_t background,
                         float font_size);
 
+/* Metnin gercek piksel genisligi (ortalamak/hizalama icin). FreeType
+ * fontu yoksa 8x8 fontun genisligine duser. */
+int ui_text_width(const char *text, float font_size);
+
 /* =========================================================================
  * PENCERE YÖNETİMİ VE OPA UYGULAMA API
  * ========================================================================= */
@@ -155,6 +160,28 @@ void ui_draw_text_bold(const char *text, int x, int y,
  * @return Başarılı olursa pencere indeksini (>=0), yer yoksa -1 döner.
  */
 int opa_window_create(const char *title, int custom_w, int custom_h, gui_draw_cb_t draw_cb);
+
+/* Pencere olay/veri kancalari. Ring3 uygulama pencereleri (kwin.c) bu
+ * setter'lar uzerinden klavye, fare ve kapatma olaylarini alir. */
+void gui_set_key_callback(int win_id, void (*cb)(int win_id, char ch, uint8_t scancode));
+/* M5: basma/birakma + modifier bilgisi isteyen pencereler icin genisletilmis
+ * klavye kancasi. Kayitliysa eski (2 argumanli) kanca cagrilmaz. */
+void gui_set_key_ex_callback(int win_id,
+                             void (*cb)(int win_id, char ch, uint8_t scancode,
+                                        int pressed, uint8_t mods));
+void gui_set_close_callback(int win_id, void (*cb)(int win_id));
+void gui_set_mouse_callback(int win_id, void (*cb)(int win_id, int x, int y, uint8_t buttons));
+/* M5: imlec her hareket ettiginde (icerik alaninda) cagrilir. */
+void gui_set_mouse_move_callback(int win_id,
+                                 void (*cb)(int win_id, int x, int y, uint8_t buttons));
+void gui_window_set_user_data(int win_id, void *data);
+
+/* M5: genisletilmis tus dagitimi. keyboard.c / kernel.c kullanir. */
+void gui_dispatch_key_ex(char ch, uint8_t scancode, int pressed, uint8_t mods);
+/* Eski sozlesme (yalnizca basilma + karakter). */
+int gui_top_window_id(void);
+/* Eski sozlesme (yalnizca basilma + karakter). */
+void gui_dispatch_key(char ch, uint8_t scancode);
 
 /**
  * @brief Belirtilen indeksteki pencereyi kapatır.

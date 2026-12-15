@@ -33,7 +33,10 @@ static uint8_t kernel_syscall_stack[KERNEL_SYSCALL_STACK_SIZE] __attribute__((al
 
 static void write_tss(int num, uint16_t ss0, uint32_t esp0) {
     uint32_t base = (uint32_t)&kernel_tss;
-    uint32_t limit = base + sizeof(tss_entry_t);
+    /* GDT limit alani "son gecerli bayt"tir (boyut - 1). Eskiden buraya
+     * base + sizeof(tss_entry_t) yaziliyordu; bu, 20-bit limit alaninda
+     * kirpilip TSS erisimlerinde #GP'ye yol acabiliyordu. */
+    uint32_t limit = sizeof(tss_entry_t) - 1;
 
     gdt_set_gate(num, base, limit, 0xE9, 0x00);
 

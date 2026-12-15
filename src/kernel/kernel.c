@@ -102,8 +102,6 @@ void kernel_main(uint32_t magic, uint32_t mb_addr)
 {
 	
 
-    mouse_x = graphics_width() / 2;
-    mouse_y = graphics_height() / 2;
     vfs_init();
     vfs_mount("/", ramfs_get_driver());
 
@@ -163,7 +161,12 @@ void kernel_main(uint32_t magic, uint32_t mb_addr)
 	
 	
     terminal_clear();
-   
+
+    /* M3: Fare imleci, grafik sistemi hazir olduktan SONRA ekranin ortasina
+     * konumlandirilir (onceden graphics_width() 0 donuyordu). */
+    mouse_x = (int)graphics_width() / 2;
+    mouse_y = (int)graphics_height() / 2;
+
     gui_init();
 
     /* ⚡ Donanımsal Kesmeleri ve Preemptive Çoklu Görevi Başlat */
@@ -172,6 +175,8 @@ void kernel_main(uint32_t magic, uint32_t mb_addr)
     mouse_packet_t mouse_pkt;
     char kb_char;
     uint8_t kb_scancode;
+    bool kb_pressed;
+    uint8_t kb_mods;
     bool is_clicked = false;
     bool is_right_clicked = false;
 	
@@ -192,9 +197,10 @@ void kernel_main(uint32_t magic, uint32_t mb_addr)
             ksaver_poke();
         }
 
-        if (keyboard_try_read_event(&kb_char, &kb_scancode)) {
+        if (keyboard_try_read_event_ex(&kb_char, &kb_scancode, &kb_pressed, &kb_mods)) {
             { bool sv_was_active = ksaver_active(); ksaver_poke();
-              if (!sv_was_active) gui_dispatch_key(kb_char, kb_scancode); }
+              if (!sv_was_active)
+                  gui_dispatch_key_ex(kb_char, kb_scancode, kb_pressed ? 1 : 0, kb_mods); }
         }
 
         net_poll();

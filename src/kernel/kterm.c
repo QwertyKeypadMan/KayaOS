@@ -4,6 +4,7 @@
 #include "kernel/ramfs.h"
 #include "kernel/kstring.h"
 #include "kernel/keyboard.h"
+#include "kernel/kapp.h"
 #include "kernel/version.h"
 #include "kernel/apic.h"
 #include "src/kernel/net/socket.h"
@@ -44,6 +45,14 @@ static void kterm_append_line(const char *text, uint32_t color) {
     }
     k_strlcpy(g_term.lines[TERM_ROWS - 1].text, text, TERM_COLS);
     g_term.lines[TERM_ROWS - 1].color = color;
+}
+
+/* Ring3 uygulamalarinin (CON_ACT_PRINT_LINE) terminale satir eklemesi icin
+ * disa acilan sarmalayici. Boylece uygulama ciktisi sabit ekran koordinatlarina
+ * cizilmek yerine terminal gecmisinde kalici olur. */
+void kterm_print_line(const char *text) {
+    if (text == NULL) return;
+    kterm_append_line(text, graphics_rgb(202, 211, 245));
 }
 
 /* "a.b.c.d" bicimindeki IP adresini 4 baytlik diziye cevirir */
@@ -176,9 +185,9 @@ static void kterm_dispatch_cmd(const char *input_str) {
     if (k_streq(cmd, "help")) {
         kterm_append_line("Komutlar:", col_info);
         kterm_append_line("help, clear, version, pwd, cd, ls, cat, run", col_info);
-        kterm_append_line("touch, mkdir, write, append, echo, rm, tree, mem", col_info);
-        kterm_append_line("beep [f] [ms], play <dosya.wav>, volume <0-100>", graphics_rgb(166, 227, 161));
-        kterm_append_line("sndstat, stop, nettest <ip> <p>, reboot, halt, exit", col_info);
+        kterm_append_line("runelf <elf>, runapp <kapp>, touch, mkdir, write, append", col_info);
+        kterm_append_line("echo, rm, tree, mem, beep [f] [ms], play <dosya.wav>", graphics_rgb(166, 227, 161));
+        kterm_append_line("volume <0-100>, sndstat, stop, nettest <ip> <p>, reboot, halt, exit", col_info);
     } else if (k_streq(cmd, "clear")) {
         for (int r = 0; r < TERM_ROWS; r++) {
             g_term.lines[r].text[0] = '\0';
@@ -642,11 +651,35 @@ static void kterm_dispatch_cmd(const char *input_str) {
         if (arg[0] == '\0') {
             kterm_append_line("Kullanım: runelf <dosya>  (örn: runelf /hello.elf)", col_warn);
         } else {
-            kterm_append_line("ELF yukleniyor ve Ring3'e geciliyor...", col_info);
+            kterm_append_line("ELF yukleniyor, yeni Ring3 sureci kuyruga aliniyor...", col_info);
             extern int run_elf_from_ramfs(const char *filename);
             int rc = run_elf_from_ramfs(arg);
             if (rc < 0) {
                 kterm_append_line("ELF yüklenemedi (serial log'a bak).", col_error);
+            } else {
+                kterm_append_line("Surec olusturuldu; pencere/terminal arkada calisiyor.", col_info);
+            }
+        }
+    } else if (k_streq(cmd, "runapp")) {
+        if (arg[0] == '\0') {
+            kterm_append_line("Kullanım: runapp <dosya.kapp> [arg...]", col_warn);
+        } else {
+            /* M5: ilk bosluga kadar yol, geri kalani uygulama argumani. */
+            char path[128];
+            int pi = 0;
+            const char *p = arg;
+            while (*p != '\0' && *p != ' ' && pi < (int)sizeof(path) - 1) {
+                path[pi++] = *p++;
+            }
+            path[pi] = '\0';
+            while (*p == ' ') p++;
+
+            kterm_append_line("KAPP yukleniyor, yeni Ring3 sureci kuyruga aliniyor...", col_info);
+            int rc = run_kapp_from_ramfs_args(path, (*p != '\0') ? p : NULL);
+            if (rc < 0) {
+                kterm_append_line("KAPP yüklenemedi (serial log'a bak).", col_error);
+            } else {
+                kterm_append_line("Surec olusturuldu; pencere/terminal arkada calisiyor.", col_info);
             }
         }
     } else if (k_streq(cmd, "exit")) {

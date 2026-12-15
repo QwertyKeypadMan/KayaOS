@@ -1,0 +1,227 @@
+M5 -- kapp Runtime v2
+=====================
+Tarih      : 2026-12-13
+Durum      : TAMAM (M5 kabul testi PASS, M3 ve M4 regresyonu PASS)
+ISO        : build/kayaos.iso (M5 derlemesi)
+Test kaniti: backups/M5_20261212_093000/logs/
+
+-----------------------------------------------------------------------------
+1. TAMAMLANAN OZELLIKLER (kaynak koddan dogrulanmis)
+-----------------------------------------------------------------------------
+1.1 Surec basina heap (libkaya)
+    - 1 MiB (KAYA_HEAP_SIZE = 1024*1024) statik arena, surec basina.
+    - kaya_malloc / kaya_calloc / kaya_realloc / kaya_free.
+    - First-fit yerlesim, free sonrasi komsu blok birlestirme (coalescing).
+    - kaya_heap_total / kaya_heap_used / kaya_heap_blocks istatistikleri.
+    - Kanit: "[M5] heap ok used_after=0 blocks=1"
+            "[M5] selftest heap=PASS"
+
+1.2 argv / argc / cmdline
+    - Yeni syscall: SYS_ACT_GET_ARGS = 104 (HANDLE_SYSTEM).
+    - process_t.args[256], MAX_PROCESS_ARGS_LEN = 255.
+    - kterm "runapp <yol> [arg...]" ilk bosluga kadar yolu, gerisini
+      arguman olarak ayirir.
+    - kapp_loader komut satirini "<uygulama yolu> <arg...>" olarak yazar;
+      argv[0] uygulama yoludur.
+    - libkaya: kaya_argc / kaya_argv / kaya_cmdline.
+    - Kanit: argc=3, argv[1]=alpha, argv[2]=beta,
+            cmdline=/kruntime.kapp alpha beta
+
+1.3 Buyuk kullanici yigini
+    - .kapp ve ELF yukleyicide USER_STACK_PAGES = 64 (256 KiB).
+    - Kanit: kruntime/kpanel/kcanvas bu yiginla acilip kapandi; page fault 0.
+
+1.4 Surec baslatma, bekleme ve cikis kodu
+    - PROC_ACT_SPAWN = 203, PROC_ACT_WAIT = 204.
+    - kaya_spawn / kaya_wait / kaya_wait_blocking / kaya_kill /
+      kaya_suspend / kaya_resume.
+    - 32 girislik ayri exit-record defteri: zombie reaper kaydi silse bile
+      cikis kodu kaybolmaz; kprocess_wait bunu tuketir.
+    - process_set_parent ile ebeveyn bagi.
+    - Kanit: "[M5] spawn /kchild.kapp -> pid=3"
+            "[M5] wait pid=3 code=42"
+
+1.5 Uygulamadan seri log
+    - CON_ACT_SERIAL_LOG = 306; libkaya kaya_log / kaya_logf.
+    - Kanit: tum "[M5] ..." ve "[M5-CHILD] ..." satirlari.
+
+1.6 Dosya metaverisi ve dizin listesi
+    - FS_ACT_STAT = 406, FS_ACT_LIST = 407.
+    - kaya_stat / kaya_readdir (RAMFS uzerinde salt-okunur).
+    - Kanit: stat /kpanel.kapp size=13388 type=1 node=20
+            readdir / count=8 (Boot, System, Userspace, hello.elf,
+            kmon.kapp, kpanel.kapp, kcanvas.kapp, kruntime.kapp)
+
+1.7 Klavye: basma + birakma + modifier
+    - keyboard_try_read_event_ex / keyboard_get_mods.
+    - 0xE0 onek desteği; shift=1, ctrl=2, alt=4, caps=8.
+    - kwin_event_t.pressed ve kwin_event_t.mods alanlari.
+    - "[KWIN] Tus:" logu yalnizca basma olayinda yazilir (M3/M4 uyumu).
+    - Kanit: "KEY down ch=A sc=30 mods=1", "KEY down ch=b sc=48 mods=2",
+            "KEY up ..." olaylari.
+
+1.8 Fare hareketi ve odak olaylari
+    - KWIN_EV_MOUSE_MOVE = 4: koordinat/buton degisiminde, pencere icerigi
+      koordinatlariyla (baslik cubugu haric) dagitilir.
+    - KWIN_EV_FOCUS = 5: kwin_poll icinde gui_top_window_id() karsilastirmasi
+      ile sentezlenir; ev.x = 1 odakli, 0 odaksiz.
+    - Kanit: "[M5] MOVE x=209 y=91 buttons=0", "[M5] CLICK ...",
+            "[M5] FOCUS 1"
+
+1.9 Diger
+    - SYS_ACT_GET_PID = 105; kaya_getpid (NULL arguman istisnasi).
+    - kpanel alt basligi "Ring3 / libkaya -- M5" / "M5 canvas" olarak
+      guncellendi (M3 testi duzene duyarli degil; PASS).
+
+-----------------------------------------------------------------------------
+2. KISMI / SINIRLI OZELLIKLER
+-----------------------------------------------------------------------------
+- Heap, ayri bir çekirdek sayfa haritalama mekanizmasi degil; libkaya icinde
+  surec basina 1 MiB statik arena. mmap/brk yok, arena buyumez.
+  Bu nedenle her .kapp'in .bss/memsz'i ~1 MiB buyur (kpanel memsz ~1.1 MiB).
+  Arena dolunca kaya_malloc NULL doner.
+- Dosya API'si salt-okunur metaveri + dizin listesi. RAMFS_FILE_CAPACITY
+  131072 bayt (128 KiB), RAMFS_MAX_NODES 128. Buyuk dosya/stream yok.
+- kaya_wait_blocking, 10 ms uykuyla yoklayan bir dongudur; scheduler
+  tarafinda gercek "blocked" durumu yoktur.
+- Klavye: tus tekrari, dead-key/IME, Unicode kompozisyon yok. Modifier
+  bitleri shift/ctrl/alt/caps ile sinirli.
+- Fare: yalnizca icerik alaninda hareket; baslik cubugu/cerceve hareketi
+  uygulamaya iletilmez. Mouse capture/grab yok.
+- Odak, en ustteki pencere kuraliyla sentezlenir; ayri bir focus politikasi
+  veya tiklama ile odak degistirme kurali eklenmedi.
+- kwin_event_t ABI'si buyudu (pressed/mods). Eski .kapp dosyalari yeniden
+  derlenmelidir; hello.elf etkilenmez.
+
+-----------------------------------------------------------------------------
+3. PLANLANMIS (M5 kapsaminda YOK)
+-----------------------------------------------------------------------------
+- mmap/brk, dinamik buyuyen heap, paylasimli bellek, guard page.
+- Buyuk dosya/stream API'si, yazma odakli FS, AHCI/disk entegrasyonu
+  (proje karari: RAMFS modeli korunuyor).
+- PTY/pipe, gercek blocking wait, semaphore/mutex gibi senkronizasyon.
+- Alpha kanali, damage-rect, coklu canvas, gercek zamanli ses.
+- Terminal, ayarlar, tarayici ve Doom'un .kapp altyapisina tasinmasi
+  (M5 bunlarin ortak temelini saglar).
+
+-----------------------------------------------------------------------------
+4. DEGISEN DOSYALAR (M5 oncesi yedek: bu klasorun kok agaci)
+-----------------------------------------------------------------------------
+Makefile
+include/kaya/libkaya.h
+include/kernel/gui.h
+include/kernel/kapp.h
+include/kernel/keyboard.h
+include/kernel/kwin.h
+include/kernel/process.h
+include/kernel/ramfs.h
+src/generated/assets.c
+src/kernel/elf_loader.c
+src/kernel/gui.c
+src/kernel/kapp_loader.c
+src/kernel/kernel.c
+src/kernel/keyboard.c
+src/kernel/kterm.c
+src/kernel/kwin.c
+src/kernel/process.c
+src/kernel/ramfs.c
+src/kernel/syscalls.c
+userspace/libkaya/libkaya.c
+userspace/apps/kpanel/kpanel.c   (M5 alt basligi; M5 oncesi kopya:
+                                  backups/M4_20261212_081500/userspace/apps/kpanel/kpanel.c)
+
+YENI DOSYALAR
+userspace/apps/kchild/Makefile
+userspace/apps/kchild/crt0.asm
+userspace/apps/kchild/app.ld
+userspace/apps/kchild/kchild.c
+userspace/apps/kruntime/Makefile
+userspace/apps/kruntime/crt0.asm
+userspace/apps/kruntime/app.ld
+userspace/apps/kruntime/kruntime.c
+
+URETILEN (derleme ciktilari)
+assets/kchild.kapp
+assets/kruntime.kapp
+
+NOT: backups/M5_20261212_093000/pre_fix/ klasoru, M5 kabul testindeki iki
+hatayi duzeltmeden ONCEKI ara surumleri tutar (process.c/.h, kapp_loader.c,
+libkaya.c, kruntime.c). M5 oncesine donus icin kok agac kullanilmalidir.
+
+-----------------------------------------------------------------------------
+5. TEST SIRASINDA YAPILAN IKI DUZELTME
+-----------------------------------------------------------------------------
+a) Arguman yarisi: process_create_user sureci READY yaptiktan sonra
+   process_set_args cagriliyordu; yeni surec ilk zamanlamada bos komut
+   satiri goruyordu. process_create_user_ex(...) eklendi; args ve ppid
+   surec READY olmadan once yaziliyor.
+b) cmdline bozulmasi: args_load tokenizer'i g_cmdline uzerinde calisiyor,
+   bosluklari '\0' yapiyordu; kaya_cmdline() yalnizca yolu donduruyordu.
+   Tokenizasyon ayri g_argbuf kopyasi uzerinde yapiliyor; g_cmdline korunuyor.
+
+-----------------------------------------------------------------------------
+6. DOGRULAMA
+-----------------------------------------------------------------------------
+M5 kabul testi (m5_test.py):
+  argc/argv/cmdline            OK
+  heap malloc/free/realloc     OK
+  stat /kpanel.kapp            OK
+  readdir / (8 giris)          OK
+  key down/up                  OK
+  shift mods=1 / ctrl mods=2   OK
+  mouse move / click           OK
+  focus olayi                  OK
+  spawn + child argv           OK
+  wait code=42                 OK
+  q ile kapanis (kod 0)        OK
+  5x ac/kapat stres            OK
+  kpanel + kcanvas ac/kapat    OK
+  acilis/kapanis               : 8/8
+  kod 0 cikis                  : 8
+  PANIC / page fault           : 0 / 0
+  sonuc                        : M5 TEST: PASS
+
+M3 regresyonu (m3_test.py, M5 ISO):
+  22/22 pencere ac/kapat, 22 kod 0, fare=2, tus=20,
+  PANIC=0, page fault=0  ->  M3 TEST: PASS
+
+M4 regresyonu (m4_test.py, M5 ISO):
+  12/12 ac/kapat, 12 kod 0, canvas cyan=734 pink=829, tik sari=203,
+  PANIC/page fault=0  ->  M4 TEST: PASS
+
+Loglar:
+  backups/M5_20261212_093000/logs/m5_serial.log
+  backups/M5_20261212_093000/logs/m5-1.ppm, m5-2.ppm
+  backups/M3_20261211_072000/logs/  (M5 ISO ile yeniden kosuldu)
+  backups/M4_20261212_081500/logs/  (M5 ISO ile yeniden kosuldu)
+  Test betikleri: backups/M5_20261212_093000/logs/m3_test.py, m4_test.py,
+                  m5_test.py
+
+-----------------------------------------------------------------------------
+7. TAM GERI DONUS (M5 oncesi duruma)
+-----------------------------------------------------------------------------
+WSL Ubuntu icinde:
+
+  cd /mnt/c/Users/armutt/Downloads/OS-main/OS-main
+
+  # 1) Degisen dosyalari yedekten geri yukle
+  cp backups/M5_20261212_093000/Makefile Makefile
+  cp -a backups/M5_20261212_093000/include/. include/
+  cp -a backups/M5_20261212_093000/src/. src/
+  cp -a backups/M5_20261212_093000/userspace/. userspace/
+  cp backups/M4_20261212_081500/userspace/apps/kpanel/kpanel.c \
+     userspace/apps/kpanel/kpanel.c
+
+  # 2) M5 ile eklenen dosyalari kaldir
+  rm -rf userspace/apps/kchild userspace/apps/kruntime
+  rm -f assets/kchild.kapp assets/kruntime.kapp
+
+  # 3) Yeniden derle
+  make apps && make all && make iso
+
+Notlar:
+- src/generated/assets.c yedekten geri gelir; "make apps" onu yeniden uretir.
+- Yalnizca son iki duzeltmeyi geri almak isterseniz pre_fix/ altindaki
+  process.c, process.h, kapp_loader.c, libkaya.c, kruntime.c dosyalarini
+  ilgili yollara kopyalayin. Bu, M5'i bozar; sadece teshis amaciyla kullanin.
+- Depo git deposu degildir; tek geri donus yolu backups/ agacidir.

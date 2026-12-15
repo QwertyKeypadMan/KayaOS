@@ -121,6 +121,9 @@ static void fault_panic(int vector, uint32_t error_code, uint32_t eip, int has_e
 // src/kernel/idt.c (veya syscall_init fonksiyonu içine)
 
 extern void isr_syscall_entry(void);
+/* M7: #PF icin ozel assembly giris noktasi (hata kodu + CR2 + CS'yi
+ * C dagitucusuna aktarir; cozulurse iret, aksi halde surec oldurulur). */
+extern void isr_pagefault_entry(void);
 
 void syscall_init(void) {
     /* 
@@ -163,7 +166,8 @@ DEFINE_ISR_ERR(10)
 DEFINE_ISR_ERR(11)
 DEFINE_ISR_ERR(12)
 DEFINE_ISR_ERR(13)
-DEFINE_ISR_ERR(14)
+/* M7: vector 14 (Page Fault) artik isr_pagefault_entry tarafindan
+ * yonetiliyor; DEFINE_ISR_ERR(14) kaldirildi. */
 DEFINE_ISR_NOERR(16)
 DEFINE_ISR_ERR(17)
 DEFINE_ISR_NOERR(18)
@@ -181,8 +185,10 @@ void idt_init(void) {
     SET(0);  SET(1);  SET(2);  SET(3);
     SET(4);  SET(5);  SET(6);  SET(7);
     SET(8);  SET(10); SET(11); SET(12);
-    SET(13); SET(14); SET(16); SET(17);
+    SET(13); SET(16); SET(17);
     SET(18); SET(19);
+    /* M7: #PF ozel handler. */
+    idt_set_gate(14, (uint32_t)isr_pagefault_entry, 0x08, 0x8E);
     /* int 0x80 (Ring3'ten cagrilabilen syscall kapisi) -- daha once
      * tanimliydi ama hicbir yerden CAGRILMIYORDU, bu yuzden isr_syscall_entry
      * hic IDT'ye kaydedilmiyordu. */

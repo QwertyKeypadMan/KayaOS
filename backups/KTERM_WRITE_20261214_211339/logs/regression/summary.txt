@@ -1,0 +1,85 @@
+===== kterm =====
+EXIT=0
+  stress 1/3                             OK
+  stress 2/3                             OK
+  stress 3/3                             OK
+
+--- SONUC ---
+acilis/kapanis     : 5/5
+kterm READY/exit   : 4/4
+kod 0 cikis        : 5
+PANIC / page fault : 0 / 0
+dump1              : 2359312 bayt
+
+kterm TEST: PASS
+===== m7 =====
+EXIT=0
+  /kmem.kapp                           OK
+  /kruntime.kapp                       OK
+
+--- SONUC ---
+acilis/kapanis     : 6/6 (beklenen 6)
+kod 0 cikis        : 8
+kod -11 kill       : 4 (guard + gecersiz erisim)
+PANIC / page fault : 0 / 0
+frame/OOM hatasi   : 0
+dump1              : 2359312 bayt
+
+M7 TEST: PASS
+===== m6 =====
+EXIT=0
+  /kcanvas.kapp kapanis              OK
+  /kruntime.kapp acilis              OK
+  /kruntime.kapp kapanis             OK
+
+--- SONUC ---
+acilis/kapanis     : 9/9 (beklenen 9)
+kod 0 cikis        : 9
+PANIC / page fault : 0 / 0
+frame/OOM hatasi   : 0
+dump1              : 2359312 bayt
+
+M6 TEST: PASS
+===== m5 =====
+EXIT=0
+--- SONUC ---
+acilis/kapanis     : 8/8 (beklenen 8)
+kod 0 cikis        : 8
+zombie temizlenen  : 9
+kernel tus olayi   : 12
+fare tik olayi     : 1
+PANIC / page fault : 0 / 0
+dump1              : 2359312 bayt
+dump2              : 2359312 bayt
+dump3              : 0 bayt
+
+M5 TEST: PASS
+===== m4 =====
+EXIT=0
+fare olayi         : 1
+toplam ac/kapat    : 12/12 (beklenen 12)
+kod 0 cikis        : 12
+zombie temizlenen  : 12
+PANIC / page fault : 0 / 0
+canvas cyan/pink   : 734 / 829
+tik isareti sari   : 203
+dump1              : 2359312 bayt
+dump2              : 2359312 bayt
+dump3              : 2359312 bayt
+
+M4 TEST: PASS
+===== m3 =====
+EXIT=0
+fare olayi         : 2
+tus olayi          : 20
+zombie temizlenen  : 22
+PANIC              : 0
+page fault         : 0
+dump1              : 2359312 bayt
+dump2              : 2359312 bayt
+dump3              : 2359312 bayt
+dump4              : 2359312 bayt
+dump5              : 2359312 bayt
+
+M3 TEST: PASS
+ALL_DONE

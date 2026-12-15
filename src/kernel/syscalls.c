@@ -19,6 +19,16 @@
 #include "kernel/ramfs.h"
 #include "kernel/paging.h"
 #include "kernel/kstring.h"
+#include "kernel/kwin.h"
+#include "kernel/kapp.h"
+#include "kernel/shm.h"
+#include "kernel/kclock.h"
+#include "kernel/audio/audio.h"
+#include "kernel/driver/audio/ac97.h"
+#include "src/kernel/net/socket.h"
+
+/* M8b: kterm.kapp birebir terminal icin cekirdek servisleri. */
+extern int run_elf_from_ramfs(const char *filename);
 
 int _open(const char *name, int flags, ...);
 int _read(int file, char *ptr, int len);
@@ -33,6 +43,7 @@ int _lseek(int file, int ptr, int dir);
  * ve _write() syscall'lari argumanlari yanlis registerlerden okuyup
  * cop veri/cokme uretiyordu. */
 extern void graphics_draw_text(int x, int y, const char* text, unsigned int foreground, unsigned int background, int scale);
+extern void graphics_reset_clip(void);
 extern uint32_t paging_identity_map_limit(void);
 
 // --- Terminal Ayarları ---
@@ -60,22 +71,52 @@ typedef int32_t handle_t;
 
 // Sabit Sistem Handle'ları
 #define HANDLE_SYSTEM   ((handle_t)0)  // Sistem Bilgisi ve Saat
-#define HANDLE_PROCESS  ((handle_t)1)  // Görev ve Süreç Yöneticisi
+#define HANDLE_PROCESS  ((handle_t)1)  // Görev ve Süreç Yöneticisi (çekirdek içi)
 #define HANDLE_CONSOLE  ((handle_t)2)  // Ekran Çıktısı ve Terminal
 #define HANDLE_RAMFS    ((handle_t)3)  // Sanal Dosya Sistemi
+/* int 0x80 ABI'sinde eax==1 SYS_EXIT için ayrılmıştır. Bu yüzden Ring3
+ * uygulamaları süreç nesnesine bu takma handle ile erişir; çekirdek
+ * aşağıdaki switch'te 1 ve 4'ü aynı işleve yönlendirir. */
+#define HANDLE_PROCESS_USER ((handle_t)4)
+/* M8b: kapp uyumluluk katmani icin ses ve ag nesneleri. */
+#define HANDLE_AUDIO    ((handle_t)6)
+#define HANDLE_NET      ((handle_t)7)
 
 // 1. System Actions (HANDLE_SYSTEM)
 #define SYS_ACT_GET_STATS     101
 #define SYS_ACT_GET_TIME      102
+#define SYS_ACT_SLEEP_MS      103
+#define SYS_ACT_GET_ARGS      104   /* M5 */
+#define SYS_ACT_GET_PID       105   /* M5 */
+#define SYS_ACT_BRK           106   /* M6: program break (heap) */
+#define SYS_ACT_MMAP          107   /* M6: anonim mmap */
+#define SYS_ACT_MUNMAP        108   /* M6: mmap geri alma */
+#define SYS_ACT_MEM_INFO      109   /* M6: bellek yerlesim bilgisi */
+/* M7: paylasimli bellek + sanal bellek istatistikleri. */
+#define SYS_ACT_SHM_CREATE    110
+#define SYS_ACT_SHM_OPEN      111
+#define SYS_ACT_SHM_MAP       112
+#define SYS_ACT_SHM_UNMAP     113
+#define SYS_ACT_SHM_DESTROY   114
+#define SYS_ACT_VM_STATS      115
+/* M8b: kterm.kapp birebir terminal servisleri. */
+#define SYS_ACT_UPTIME_MS     116
+#define SYS_ACT_RUN_ELF       117
+#define SYS_ACT_POWER         118
 
 // 2. Process Actions (HANDLE_PROCESS)
 #define PROC_ACT_GET_LIST     201
 #define PROC_ACT_CONTROL      202
+#define PROC_ACT_SPAWN        203   /* M5 */
+#define PROC_ACT_WAIT         204   /* M5 */
 
 // 3. Console Actions (HANDLE_CONSOLE)
 #define CON_ACT_WRITE_TEXT    301
 #define CON_ACT_DRAW_TEXT     302
 #define CON_ACT_CLEAR         303
+#define CON_ACT_SET_CURSOR    304
+#define CON_ACT_PRINT_LINE    305
+#define CON_ACT_SERIAL_LOG    306   /* M5 */
 
 // 4. Storage / RamFS Actions (HANDLE_RAMFS)
 #define FS_ACT_OPEN           401
@@ -83,6 +124,25 @@ typedef int32_t handle_t;
 #define FS_ACT_WRITE          403
 #define FS_ACT_SEEK           404
 #define FS_ACT_CLOSE          405
+#define FS_ACT_STAT           406   /* M5 */
+#define FS_ACT_LIST           407   /* M5 */
+#define FS_ACT_MKDIR          408   /* M8: dizin olustur */
+#define FS_ACT_REMOVE         409   /* M8: dosya/dizin sil */
+#define FS_ACT_INFO           410   /* M8b: RAMFS istatistikleri */
+
+/* M8b: ses action'lari. */
+#define AUDIO_ACT_INFO        601
+#define AUDIO_ACT_BEEP        602
+#define AUDIO_ACT_PLAY        603
+#define AUDIO_ACT_SET_VOLUME  604
+#define AUDIO_ACT_STOP        605
+
+/* M8b: nettest icin TCP action'lari. */
+#define NET_ACT_SOCKET        701
+#define NET_ACT_CONNECT       702
+#define NET_ACT_SEND          703
+#define NET_ACT_RECV          704
+#define NET_ACT_CLOSE         705
 
 // Mesaj Paket Yapıları (Yapılandırılmış Argümanlar)
 typedef struct {
@@ -104,6 +164,11 @@ typedef struct {
 } sys_msg_draw_text_t;
 
 typedef struct {
+    int x;
+    int y;
+} sys_msg_set_cursor_t;
+
+typedef struct {
     const char* name;
     int flags;
 } sys_msg_fs_open_t;
@@ -113,6 +178,176 @@ typedef struct {
     char* buffer;
     size_t length;
 } sys_msg_fs_io_t;
+
+/* M5 mesaj yapilari (kullanici tarafi libkaya.h ile ayni duzen). */
+typedef struct {
+    char *buf;
+    int cap;
+} sys_msg_args_t;
+
+typedef struct {
+    const char *path;
+    const char *args;
+} sys_msg_spawn_t;
+
+typedef struct {
+    uint32_t pid;
+    int *code;
+} sys_msg_wait_t;
+
+typedef struct {
+    uint32_t size;
+    int type;
+    int node;
+} sys_msg_stat_t;
+
+typedef struct {
+    char name[32];
+    int type;
+    uint32_t size;
+} sys_msg_dirent_t;
+
+typedef struct {
+    const char *path;
+    sys_msg_stat_t *out;
+} sys_msg_fs_stat_t;
+
+typedef struct {
+    const char *path;
+    int index;
+    sys_msg_dirent_t *out;
+} sys_msg_fs_list_t;
+
+/* M8: yol tabanli RAMFS islemleri (mkdir/remove). */
+typedef struct {
+    const char *path;
+} sys_msg_fs_path_t;
+
+/* M8b: kterm.kapp birebir terminal mesajlari. */
+typedef struct {
+    uint32_t used_nodes;
+    uint32_t total_nodes;
+    uint32_t used_bytes;
+    uint32_t total_bytes;
+} sys_msg_fs_info_t;
+
+typedef struct {
+    bool present;
+    bool playing;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint16_t nambar;
+    uint16_t nabmbar;
+    uint32_t sample_rate;
+    uint8_t master_volume;
+    uint8_t pcm_volume;
+    bool vra_supported;
+    uint32_t queued_bytes;
+    uint32_t total_samples_played;
+} sys_msg_audio_info_t;
+
+typedef struct {
+    uint32_t freq;
+    uint32_t duration_ms;
+    uint32_t volume_pct;
+} sys_msg_audio_beep_t;
+
+typedef struct {
+    const char *path;
+} sys_msg_audio_play_t;
+
+typedef struct {
+    uint32_t master;
+    uint32_t pcm;
+} sys_msg_audio_volume_t;
+
+typedef struct {
+    sys_msg_audio_info_t *out;
+} sys_msg_audio_info_req_t;
+
+typedef struct {
+    int domain;
+    int type;
+    int protocol;
+} sys_msg_net_socket_t;
+
+typedef struct {
+    int sock;
+    uint32_t ip;
+    uint32_t port;
+} sys_msg_net_connect_t;
+
+typedef struct {
+    int sock;
+    void *buf;
+    int len;
+} sys_msg_net_io_t;
+
+typedef struct {
+    int sock;
+} sys_msg_net_close_t;
+
+typedef struct {
+    const char *path;
+} sys_msg_run_elf_t;
+
+typedef struct {
+    int cmd;
+    const char *reason;
+} sys_msg_power_t;
+
+/* M6 bellek mesaj yapilari (libkaya.h ile ayni duzen). */
+typedef struct {
+    uint32_t new_brk;      /* 0 = sorgu */
+} sys_msg_brk_t;
+
+typedef struct {
+    uint32_t size;
+    uint32_t flags;        /* 0 veya anonim */
+} sys_msg_mmap_t;
+
+typedef struct {
+    uint32_t addr;
+    uint32_t size;
+} sys_msg_munmap_t;
+
+typedef struct {
+    uint32_t heap_start;
+    uint32_t heap_brk;
+    uint32_t heap_limit;
+    uint32_t mmap_top;
+    uint32_t mmap_bytes;
+    uint32_t user_pages;
+} sys_msg_mem_info_t;
+
+/* M7: yeni mesaj yapilari (libkaya.h ile ayni duzen). */
+typedef struct {
+    const char *name;
+    uint32_t size;
+} sys_msg_shm_create_t;
+
+typedef struct {
+    const char *name;
+} sys_msg_shm_open_t;
+
+typedef struct {
+    uint32_t id;
+} sys_msg_shm_id_t;
+
+typedef struct {
+    uint32_t addr;
+    uint32_t size;
+} sys_msg_shm_unmap_t;
+
+typedef struct {
+    uint32_t user_pages;
+    uint32_t demand_faults;
+    uint32_t demand_pages;
+    uint32_t vma_count;
+    uint32_t mmap_bytes;
+    uint32_t shm_objects;
+    uint32_t shm_mappings;
+} sys_msg_vm_stats_t;
 
 /* ==============================================================================
  * ESKİ İÇ SİSTEM ÇAĞRILARI (İÇ FONKSİYONLAR)
@@ -171,11 +406,338 @@ int sys_process_control(uint32_t command, uint32_t pid, uint32_t arg) {
 }
 
 /* ==============================================================================
+ * M5 -- kapp Runtime v2 sistem cagrisi yardimcilari
+ * ============================================================================== */
+
+static int sys_get_args(char *buf, int cap) {
+    if (buf == NULL || cap <= 0) return -1;
+    process_t *p = process_get_current();
+    if (p == NULL) return -1;
+
+    int i = 0;
+    while (p->args[i] != '\0' && i < cap - 1) {
+        buf[i] = p->args[i];
+        i++;
+    }
+    buf[i] = '\0';
+    return i;
+}
+
+static int sys_fs_stat(const char *path, sys_msg_stat_t *out) {
+    if (path == NULL || out == NULL) return -1;
+    int node_id = ramfs_resolve(0, path);
+    if (node_id < 0) return node_id;
+    const ramfs_node_t *node = ramfs_get(node_id);
+    if (node == NULL || !node->used) return -1;
+
+    out->size = (uint32_t)node->size;
+    out->type = (int)node->type;
+    out->node = node_id;
+    return 0;
+}
+
+static int sys_fs_list(const char *path, int index, sys_msg_dirent_t *out) {
+    if (path == NULL || out == NULL || index < 0) return -1;
+    int node_id = ramfs_resolve(0, path);
+    if (node_id < 0) return node_id;
+    const ramfs_node_t *dir = ramfs_get(node_id);
+    if (dir == NULL || !dir->used) return -1;
+    if (dir->type != RAMFS_NODE_DIR) return RAMFS_ERR_NOT_DIR;
+
+    int seen = 0;
+    for (int child = dir->first_child; child >= 0; ) {
+        const ramfs_node_t *node = ramfs_get(child);
+        if (node == NULL || !node->used) break;
+
+        /* "." / ".." gibi sentetik girdileri atla (ramfs'de yok ama emniyet). */
+        bool dot = (node->name[0] == '.' &&
+                    (node->name[1] == '\0' ||
+                     (node->name[1] == '.' && node->name[2] == '\0')));
+        if (!dot) {
+            if (seen == index) {
+                int i = 0;
+                while (node->name[i] != '\0' && i < (int)sizeof(out->name) - 1) {
+                    out->name[i] = node->name[i];
+                    i++;
+                }
+                out->name[i] = '\0';
+                out->type = (int)node->type;
+                out->size = (uint32_t)node->size;
+                return 1;
+            }
+            seen++;
+        }
+        child = node->next_sibling;
+    }
+    return 0;
+}
+
+/* M8: dizin olusturma / silme. Basarili: 0, hata: negatif RAMFS kodu. */
+static int sys_fs_mkdir(const char *path) {
+    if (path == NULL || path[0] == '\0') return -1;
+    int node = ramfs_mkdir(0, path);
+    return (node >= 0) ? 0 : node;
+}
+
+static int sys_fs_remove(const char *path) {
+    if (path == NULL || path[0] == '\0') return -1;
+    return ramfs_remove(0, path);
+}
+
+/* M8b: kterm.kapp birebir terminal icin ek cekirdek servisleri. */
+static int sys_fs_info(sys_msg_fs_info_t *out) {
+    if (out == NULL) return -1;
+    out->used_nodes = (uint32_t)ramfs_used_nodes();
+    out->total_nodes = (uint32_t)ramfs_total_nodes();
+    out->used_bytes = (uint32_t)ramfs_used_bytes();
+    out->total_bytes = (uint32_t)ramfs_total_bytes();
+    return 0;
+}
+
+static int sys_audio_info(sys_msg_audio_info_t *out) {
+    if (out == NULL) return -1;
+    ac97_info_t info;
+    ac97_get_info(&info);
+    out->present = info.present;
+    out->playing = info.playing;
+    out->vendor_id = info.vendor_id;
+    out->device_id = info.device_id;
+    out->nambar = info.nambar;
+    out->nabmbar = info.nabmbar;
+    out->sample_rate = info.sample_rate;
+    out->master_volume = info.master_volume;
+    out->pcm_volume = info.pcm_volume;
+    out->vra_supported = info.vra_supported;
+    out->queued_bytes = info.queued_bytes;
+    out->total_samples_played = info.total_samples_played;
+    return 0;
+}
+
+static int sys_net_connect(sys_msg_net_connect_t *msg) {
+    if (msg == NULL) return -1;
+    struct sockaddr_in dest;
+    k_memset(&dest, 0, sizeof(dest));
+    dest.sin_family = AF_INET;
+    dest.sin_port = (uint16_t)(((msg->port & 0xFFu) << 8) | ((msg->port >> 8) & 0xFFu));
+    dest.sin_addr.s_addr = msg->ip;
+    return k_connect(msg->sock, (struct sockaddr *)&dest, sizeof(dest));
+}
+
+static bool sys_power_allowed(void) {
+    process_t *p = process_get_current();
+    if (p == NULL) return false;
+    /* M8b: reboot/halt yalnizca birebir kterm.kapp surecine acik. */
+    return k_streq(p->name, "kterm");
+}
+
+static int sys_power(sys_msg_power_t *msg) {
+    if (msg == NULL) return -1;
+    if (!sys_power_allowed()) return -1;
+    if (msg->cmd == 1) {
+        outb(0x64, 0xFE);
+        for (;;) { __asm__ __volatile__("hlt"); }
+    }
+    if (msg->cmd == 2) {
+        extern void kernel_panic(const char *reason);
+        /* GUI cizim klibi aktifken panic cagrilirsa ekran yalnizca pencere
+         * icerigine boyanir; tam ekran panic icin klibi sifirla. */
+        graphics_reset_clip();
+        kernel_panic((msg->reason != NULL) ? msg->reason : "Kullanici istegi ile sistem durduruldu.");
+        for (;;) { __asm__ __volatile__("cli; hlt"); }
+    }
+    return -1;
+}
+
+/* ==============================================================================
+ * M6 -- dinamik kullanici bellegi: brk + anonim mmap
+ * ============================================================================== */
+
+#define M6_PAGE_SIZE     4096u
+#define M6_PAGE_MASK     (M6_PAGE_SIZE - 1u)
+#define M6_PAGE_UP(x)    (((x) + M6_PAGE_MASK) & ~M6_PAGE_MASK)
+#define M6_MAP_ANON      0x1u
+/* mmap asagi dogru buyur; yiginin (0x0FF00000) uzerinde kalir. */
+#define M6_MMAP_FLOOR    0x10000000u
+
+static process_t *m6_current_user(void) {
+    process_t *p = process_get_current();
+    if (p == NULL || p->page_directory == 0) return NULL;
+    return p;
+}
+
+static int sys_brk(sys_msg_brk_t *msg) {
+    if (msg == NULL) return -1;
+    process_t *p = m6_current_user();
+    if (p == NULL || p->heap_start == 0 || p->heap_limit == 0) return -1;
+
+    uint32_t old = p->heap_brk;
+    uint32_t want = msg->new_brk;
+    if (want == 0) return (int)old;
+    if (want < p->heap_start || want > p->heap_limit) return -2;
+
+    if (want > old) {
+        /* M7: demand paging -- sayfalar simdi haritalanmaz. Ilk erisimde
+         * #PF dagitucusu frame ayirip sifirlayarak haritalar. */
+    } else if (want < old) {
+        uint32_t first = M6_PAGE_UP(want);
+        uint32_t last = M6_PAGE_UP(old);
+        for (uint32_t page = first; page < last; page += M6_PAGE_SIZE) {
+            if (paging_user_page_present(p->page_directory, page)) {
+                paging_unmap_user_page(p->page_directory, page);
+                if (p->user_pages > 0) p->user_pages--;
+            }
+        }
+    }
+
+    p->heap_brk = want;
+    return (int)want;
+}
+
+static uint32_t m6_mmap_find_gap(process_t *p, uint32_t bytes) {
+    uint32_t cand = p->mmap_top;
+    /* vmas azalan adres sirasinda tutulur. */
+    for (uint32_t i = 0; i < p->vma_count; i++) {
+        const user_vma_t *v = &p->vmas[i];
+        if (cand >= v->addr + v->size + bytes) return cand - bytes;
+        cand = v->addr;
+    }
+    if (cand >= M6_MMAP_FLOOR + bytes) return cand - bytes;
+    return 0;
+}
+
+static int m6_vma_insert(process_t *p, uint32_t addr, uint32_t size) {
+    if (p->vma_count >= MAX_USER_VMAS) return -1;
+    int idx = 0;
+    while (idx < (int)p->vma_count && p->vmas[idx].addr > addr) idx++;
+    for (int j = (int)p->vma_count; j > idx; j--) p->vmas[j] = p->vmas[j - 1];
+    p->vmas[idx].addr = addr;
+    p->vmas[idx].size = size;
+    p->vmas[idx].flags = USER_VMA_F_ANON;
+    p->vmas[idx].shm_id = 0;
+    p->vma_count++;
+    return 0;
+}
+
+static int m6_vma_remove(process_t *p, uint32_t addr, uint32_t size) {
+    for (uint32_t i = 0; i < p->vma_count; i++) {
+        if (p->vmas[i].addr == addr && p->vmas[i].size == size &&
+            !(p->vmas[i].flags & USER_VMA_F_SHM)) {
+            for (uint32_t j = i; j + 1 < p->vma_count; j++) p->vmas[j] = p->vmas[j + 1];
+            p->vma_count--;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int sys_mmap(sys_msg_mmap_t *msg) {
+    if (msg == NULL) return -1;
+    process_t *p = m6_current_user();
+    if (p == NULL) return -1;
+    if (msg->size == 0 || msg->size > 0x10000000u) return -2;
+    if (msg->flags & ~M6_MAP_ANON) return -2;
+
+    uint32_t bytes = M6_PAGE_UP(msg->size);
+    uint32_t base = m6_mmap_find_gap(p, bytes);
+    if (base == 0) return -3;
+
+    /* M7: yalnizca VMA kaydi; sayfalar ilk erisimde #PF ile haritalanir. */
+    if (m6_vma_insert(p, base, bytes) != 0) {
+        return -5;
+    }
+
+    p->mmap_bytes += bytes;
+    return (int)base;
+}
+
+static int sys_munmap(sys_msg_munmap_t *msg) {
+    if (msg == NULL) return -1;
+    process_t *p = m6_current_user();
+    if (p == NULL) return -1;
+    if (msg->size == 0) return -2;
+
+    uint32_t bytes = M6_PAGE_UP(msg->size);
+    if ((msg->addr & M6_PAGE_MASK) != 0) return -2;
+    if (m6_vma_remove(p, msg->addr, bytes) != 0) return -3;
+
+    for (uint32_t page = msg->addr; page < msg->addr + bytes; page += M6_PAGE_SIZE) {
+        if (paging_user_page_present(p->page_directory, page)) {
+            paging_unmap_user_page(p->page_directory, page);
+            if (p->user_pages > 0) p->user_pages--;
+        }
+    }
+    if (p->mmap_bytes >= bytes) p->mmap_bytes -= bytes;
+    else p->mmap_bytes = 0;
+    return 0;
+}
+
+static int sys_mem_info(sys_msg_mem_info_t *msg) {
+    if (msg == NULL) return -1;
+    process_t *p = m6_current_user();
+    if (p == NULL) return -1;
+    msg->heap_start = p->heap_start;
+    msg->heap_brk = p->heap_brk;
+    msg->heap_limit = p->heap_limit;
+    msg->mmap_top = p->mmap_top;
+    msg->mmap_bytes = p->mmap_bytes;
+    msg->user_pages = p->user_pages;
+    return 0;
+}
+
+/* ==============================================================================
+ * M7 -- demand paging istatistikleri + paylasimli bellek sistem cagrilari
+ * ============================================================================== */
+
+static int sys_vm_stats(sys_msg_vm_stats_t *msg) {
+    if (msg == NULL) return -1;
+    process_t *p = m6_current_user();
+    if (p == NULL) return -1;
+    msg->user_pages    = p->user_pages;
+    msg->demand_faults = p->demand_faults;
+    msg->demand_pages  = p->demand_pages;
+    msg->vma_count     = p->vma_count;
+    msg->mmap_bytes    = p->mmap_bytes;
+    msg->shm_objects   = shm_object_count();
+    msg->shm_mappings  = shm_mapping_count();
+    return 0;
+}
+
+static int sys_shm_create(sys_msg_shm_create_t *msg) {
+    if (msg == NULL) return -1;
+    return shm_create(msg->name, msg->size);
+}
+
+static int sys_shm_open(sys_msg_shm_open_t *msg) {
+    if (msg == NULL) return -1;
+    return shm_open(msg->name);
+}
+
+static int sys_shm_map(sys_msg_shm_id_t *msg) {
+    if (msg == NULL) return -1;
+    process_t *p = m6_current_user();
+    if (p == NULL) return -1;
+    return shm_map(p, msg->id);
+}
+
+static int sys_shm_unmap(sys_msg_shm_unmap_t *msg) {
+    if (msg == NULL) return -1;
+    process_t *p = m6_current_user();
+    if (p == NULL) return -1;
+    return shm_unmap(p, msg->addr, msg->size);
+}
+
+static int sys_shm_destroy(sys_msg_shm_id_t *msg) {
+    if (msg == NULL) return -1;
+    return shm_destroy(msg->id);
+}
+
+/* ==============================================================================
  * KAYAOS TEK VE GÜÇLÜ NESNE MESAJ DAĞITICISI: sys_invoke()
  * ============================================================================== */
 
 int sys_invoke(handle_t handle, uint32_t action, void *arg) {
-    if (!arg && action != CON_ACT_CLEAR) return -EINVAL;
+    if (!arg && action != CON_ACT_CLEAR && action != SYS_ACT_GET_PID &&
+        action != SYS_ACT_UPTIME_MS) return -EINVAL;
 
     switch (handle) {
         /* -------------------------------------------------------------
@@ -188,12 +750,67 @@ int sys_invoke(handle_t handle, uint32_t action, void *arg) {
             if (action == SYS_ACT_GET_TIME) {
                 return gettimeofday((struct timeval*)arg, NULL);
             }
+            if (action == SYS_ACT_SLEEP_MS) {
+                uint32_t ms = *(const uint32_t*)arg;
+                process_sleep(ms);
+                return 0;
+            }
+            if (action == SYS_ACT_GET_ARGS) {
+                sys_msg_args_t *msg = (sys_msg_args_t*)arg;
+                return sys_get_args(msg->buf, msg->cap);
+            }
+            if (action == SYS_ACT_GET_PID) {
+                process_t *p = process_get_current();
+                return (p != NULL) ? (int)p->pid : -1;
+            }
+            if (action == SYS_ACT_BRK) {
+                return sys_brk((sys_msg_brk_t*)arg);
+            }
+            if (action == SYS_ACT_MMAP) {
+                return sys_mmap((sys_msg_mmap_t*)arg);
+            }
+            if (action == SYS_ACT_MUNMAP) {
+                return sys_munmap((sys_msg_munmap_t*)arg);
+            }
+            if (action == SYS_ACT_MEM_INFO) {
+                return sys_mem_info((sys_msg_mem_info_t*)arg);
+            }
+            if (action == SYS_ACT_VM_STATS) {
+                return sys_vm_stats((sys_msg_vm_stats_t*)arg);
+            }
+            if (action == SYS_ACT_SHM_CREATE) {
+                return sys_shm_create((sys_msg_shm_create_t*)arg);
+            }
+            if (action == SYS_ACT_SHM_OPEN) {
+                return sys_shm_open((sys_msg_shm_open_t*)arg);
+            }
+            if (action == SYS_ACT_SHM_MAP) {
+                return sys_shm_map((sys_msg_shm_id_t*)arg);
+            }
+            if (action == SYS_ACT_SHM_UNMAP) {
+                return sys_shm_unmap((sys_msg_shm_unmap_t*)arg);
+            }
+            if (action == SYS_ACT_SHM_DESTROY) {
+                return sys_shm_destroy((sys_msg_shm_id_t*)arg);
+            }
+            if (action == SYS_ACT_UPTIME_MS) {
+                return (int)kclock_ms();
+            }
+            if (action == SYS_ACT_RUN_ELF) {
+                sys_msg_run_elf_t *msg = (sys_msg_run_elf_t*)arg;
+                if (msg->path == NULL || msg->path[0] == '\0') return -1;
+                return run_elf_from_ramfs(msg->path);
+            }
+            if (action == SYS_ACT_POWER) {
+                return sys_power((sys_msg_power_t*)arg);
+            }
             break;
 
         /* -------------------------------------------------------------
          * 2. SÜREÇ VE GÖREV YÖNETİCİSİ NESNESİ
          * ------------------------------------------------------------- */
         case HANDLE_PROCESS:
+        case HANDLE_PROCESS_USER:
             if (action == PROC_ACT_GET_LIST) {
                 sys_msg_proc_list_t *msg = (sys_msg_proc_list_t*)arg;
                 return sys_get_process_list(msg->user_buf, msg->max_count);
@@ -201,6 +818,14 @@ int sys_invoke(handle_t handle, uint32_t action, void *arg) {
             if (action == PROC_ACT_CONTROL) {
                 sys_msg_proc_ctrl_t *msg = (sys_msg_proc_ctrl_t*)arg;
                 return sys_process_control(msg->command, msg->pid, msg->arg);
+            }
+            if (action == PROC_ACT_SPAWN) {
+                sys_msg_spawn_t *msg = (sys_msg_spawn_t*)arg;
+                return run_kapp_from_ramfs_args(msg->path, msg->args);
+            }
+            if (action == PROC_ACT_WAIT) {
+                sys_msg_wait_t *msg = (sys_msg_wait_t*)arg;
+                return kprocess_wait(msg->pid, msg->code);
             }
             break;
 
@@ -222,6 +847,23 @@ int sys_invoke(handle_t handle, uint32_t action, void *arg) {
                 cursor_y = 10;
                 return 0;
             }
+            if (action == CON_ACT_SET_CURSOR) {
+                sys_msg_set_cursor_t *msg = (sys_msg_set_cursor_t*)arg;
+                if (msg->x >= 0 && msg->x < SCREEN_WIDTH) cursor_x = msg->x;
+                if (msg->y >= 0 && msg->y < SCREEN_HEIGHT) cursor_y = msg->y;
+                return 0;
+            }
+            if (action == CON_ACT_PRINT_LINE) {
+                extern void kterm_print_line(const char *text);
+                kterm_print_line((const char *)arg);
+                return 0;
+            }
+            if (action == CON_ACT_SERIAL_LOG) {
+                extern void kserial_write(const char *s);
+                kserial_write((const char *)arg);
+                kserial_write("\n");
+                return 0;
+            }
             break;
 
         /* -------------------------------------------------------------
@@ -240,9 +882,151 @@ int sys_invoke(handle_t handle, uint32_t action, void *arg) {
                 sys_msg_fs_io_t *msg = (sys_msg_fs_io_t*)arg;
                 return _write(msg->fd, msg->buffer, msg->length);
             }
+            if (action == FS_ACT_SEEK) {
+                int *a = (int*)arg;
+                return _lseek(a[0], a[1], a[2]);
+            }
             if (action == FS_ACT_CLOSE) {
                 int *fd = (int*)arg;
                 return _close(*fd);
+            }
+            if (action == FS_ACT_STAT) {
+                sys_msg_fs_stat_t *msg = (sys_msg_fs_stat_t*)arg;
+                return sys_fs_stat(msg->path, msg->out);
+            }
+            if (action == FS_ACT_LIST) {
+                sys_msg_fs_list_t *msg = (sys_msg_fs_list_t*)arg;
+                return sys_fs_list(msg->path, msg->index, msg->out);
+            }
+            if (action == FS_ACT_MKDIR) {
+                sys_msg_fs_path_t *msg = (sys_msg_fs_path_t*)arg;
+                return sys_fs_mkdir(msg->path);
+            }
+            if (action == FS_ACT_REMOVE) {
+                sys_msg_fs_path_t *msg = (sys_msg_fs_path_t*)arg;
+                return sys_fs_remove(msg->path);
+            }
+            if (action == FS_ACT_INFO) {
+                return sys_fs_info((sys_msg_fs_info_t*)arg);
+            }
+            break;
+
+        /* -------------------------------------------------------------
+         * 5. RING3 PENCERE (KWIN) NESNESİ -- M3
+         * ------------------------------------------------------------- */
+        case HANDLE_WINDOW:
+            if (action == WIN_ACT_CREATE) {
+                kwin_create_t *msg = (kwin_create_t*)arg;
+                return kwin_create(msg->title, msg->width, msg->height);
+            }
+            if (action == WIN_ACT_DESTROY) {
+                kwin_win_t *msg = (kwin_win_t*)arg;
+                return kwin_destroy(msg->win);
+            }
+            if (action == WIN_ACT_SET_TITLE) {
+                kwin_title_t *msg = (kwin_title_t*)arg;
+                return kwin_set_title(msg->win, msg->title);
+            }
+            if (action == WIN_ACT_BEGIN) {
+                kwin_win_t *msg = (kwin_win_t*)arg;
+                return kwin_begin(msg->win);
+            }
+            if (action == WIN_ACT_RECT) {
+                kwin_rect_t *msg = (kwin_rect_t*)arg;
+                return kwin_rect(msg->win, msg->x, msg->y,
+                                 msg->w, msg->h, msg->color);
+            }
+            if (action == WIN_ACT_TEXT) {
+                kwin_text_t *msg = (kwin_text_t*)arg;
+                return kwin_text(msg->win, msg->x, msg->y, msg->text,
+                                 msg->color, msg->bg, msg->scale);
+            }
+            if (action == WIN_ACT_END) {
+                kwin_win_t *msg = (kwin_win_t*)arg;
+                return kwin_end(msg->win);
+            }
+            if (action == WIN_ACT_POLL_EVENT) {
+                kwin_poll_t *msg = (kwin_poll_t*)arg;
+                return kwin_poll(msg->win, msg->event);
+            }
+            if (action == WIN_ACT_ALIVE) {
+                kwin_win_t *msg = (kwin_win_t*)arg;
+                return kwin_alive(msg->win);
+            }
+            if (action == WIN_ACT_PIXELS) {
+                kwin_pixels_t *msg = (kwin_pixels_t*)arg;
+                return kwin_pixels(msg->win, msg->x, msg->y,
+                                   msg->w, msg->h, msg->pixels);
+            }
+            if (action == WIN_ACT_TEXT_FT) {
+                kwin_text_ft_t *msg = (kwin_text_ft_t*)arg;
+                return kwin_text_ft(msg->win, msg->x, msg->y, msg->text,
+                                    msg->color, msg->bg, msg->size_x10);
+            }
+            if (action == WIN_ACT_LINE) {
+                kwin_line_t *msg = (kwin_line_t*)arg;
+                return kwin_line(msg->win, msg->x0, msg->y0,
+                                 msg->x1, msg->y1, msg->color);
+            }
+            if (action == WIN_ACT_TEXT_FT_WIDTH) {
+                kwin_text_width_t *msg = (kwin_text_width_t*)arg;
+                return kwin_text_ft_width(msg->text, msg->size_x10);
+            }
+            break;
+
+        /* -------------------------------------------------------------
+         * 6. SES (AC97) NESNESI -- M8b (kterm.kapp uyumluluk katmani)
+         * ------------------------------------------------------------- */
+        case HANDLE_AUDIO:
+            if (action == AUDIO_ACT_INFO) {
+                sys_msg_audio_info_req_t *msg = (sys_msg_audio_info_req_t*)arg;
+                return sys_audio_info(msg->out);
+            }
+            if (action == AUDIO_ACT_BEEP) {
+                sys_msg_audio_beep_t *msg = (sys_msg_audio_beep_t*)arg;
+                if (!ac97_is_present()) return -1;
+                audio_beep(msg->freq, msg->duration_ms, (uint8_t)msg->volume_pct);
+                return 0;
+            }
+            if (action == AUDIO_ACT_PLAY) {
+                sys_msg_audio_play_t *msg = (sys_msg_audio_play_t*)arg;
+                if (msg->path == NULL || msg->path[0] == '\0') return -1;
+                if (!ac97_is_present()) return -1;
+                return audio_play_wav_file(msg->path) ? 0 : -1;
+            }
+            if (action == AUDIO_ACT_SET_VOLUME) {
+                sys_msg_audio_volume_t *msg = (sys_msg_audio_volume_t*)arg;
+                audio_set_volume((uint8_t)msg->master, (uint8_t)msg->pcm);
+                return 0;
+            }
+            if (action == AUDIO_ACT_STOP) {
+                audio_stop();
+                return 0;
+            }
+            break;
+
+        /* -------------------------------------------------------------
+         * 7. AG (TCP) NESNESI -- M8b (kterm.kapp nettest)
+         * ------------------------------------------------------------- */
+        case HANDLE_NET:
+            if (action == NET_ACT_SOCKET) {
+                sys_msg_net_socket_t *msg = (sys_msg_net_socket_t*)arg;
+                return k_socket(msg->domain, msg->type, msg->protocol);
+            }
+            if (action == NET_ACT_CONNECT) {
+                return sys_net_connect((sys_msg_net_connect_t*)arg);
+            }
+            if (action == NET_ACT_SEND) {
+                sys_msg_net_io_t *msg = (sys_msg_net_io_t*)arg;
+                return k_send(msg->sock, msg->buf, (size_t)msg->len, 0);
+            }
+            if (action == NET_ACT_RECV) {
+                sys_msg_net_io_t *msg = (sys_msg_net_io_t*)arg;
+                return k_recv(msg->sock, msg->buf, (size_t)msg->len, 0);
+            }
+            if (action == NET_ACT_CLOSE) {
+                sys_msg_net_close_t *msg = (sys_msg_net_close_t*)arg;
+                return k_close_socket(msg->sock);
             }
             break;
 
@@ -312,11 +1096,11 @@ int _open(const char *name, int flags, ...) {
     if (is_tccdefs) {
         target_name = "tccdefs.h";
     } else {
-        const char *last_slash = name;
-        for (const char *p = name; *p; p++) {
-            if (*p == '/') last_slash = p + 1;
-        }
-        if (*last_slash != '\0') target_name = last_slash;
+        /* M8 denemesi: tam yol destegi. Once yalnizca dosya adi
+         * kullaniliyordu; bu, /dizin/dosya bicimindeki yollarin kokten
+         * aranmasina ve acilamamasina yol aciyordu. ramfs_resolve zaten
+         * cok seviyeli yollari destekler. */
+        target_name = name;
     }
 
     int node_id = ramfs_resolve(0, target_name);
@@ -351,6 +1135,15 @@ int _open(const char *name, int flags, ...) {
     }
 
     if (node_id < 0) return -1;
+
+    /* O_TRUNC: mevcut dosyayi sifirla (yeni olusturulan zaten bos). */
+    if (flags & O_TRUNC) {
+        ramfs_node_t *tr = (ramfs_node_t *)ramfs_get(node_id);
+        if (tr && tr->type == RAMFS_NODE_FILE) {
+            tr->size = 0;
+            if (tr->data != NULL) tr->data[0] = '\0';
+        }
+    }
 
     int fd_slot = get_free_fd();
     if (fd_slot < 0) return -1;

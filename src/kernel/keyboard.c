@@ -14,6 +14,21 @@
 
 static bool shift_pressed = false;
 static bool caps_lock = false;
+/* M5: zengin girdi -- modifier'lar ve 0xE0 oneki. */
+static bool ctrl_pressed = false;
+static bool alt_pressed = false;
+static bool e0_prefix = false;
+
+static uint8_t keyboard_mods(void) {
+    uint8_t m = 0;
+    if (shift_pressed) m |= 0x01;
+    if (ctrl_pressed)  m |= 0x02;
+    if (alt_pressed)   m |= 0x04;
+    if (caps_lock)     m |= 0x08;
+    return m;
+}
+
+uint8_t keyboard_get_mods(void) { return keyboard_mods(); }
 
 static const char keymap[128] = {
     [0x01] = 27,   /* ESC */
@@ -121,49 +136,69 @@ static const char shift_keymap[128] = {
     [0x39] = ' ',
 };
 
-static bool translate_scancode(uint8_t raw_scancode, char *out_char, uint8_t *out_scancode)
-{
+/* Ham scancode'u karakter + basma/birakma + modifier'lara cevirir.
+ * Modifier tuslari (shift/ctrl/alt/caps) olay olarak DONDURULMEZ; yalnizca
+ * durum guncellenir. Birakma olaylari (pressed=false) uygulamalara iletilir
+ * -- Doom gibi tus-durumu isteyen yazilimlar icin gereklidir. */
+static bool translate_scancode_ex(uint8_t raw_scancode, char *out_char,
+                                  uint8_t *out_scancode, bool *out_pressed,
+                                  uint8_t *out_mods) {
+    if (raw_scancode == 0xE0) {
+        e0_prefix = true;
+        return false;   /* onek tek basina olay degil */
+    }
+
     bool released = (raw_scancode & 0x80) != 0;
     uint8_t scancode = raw_scancode & 0x7F;
+    bool extended = e0_prefix;
+    e0_prefix = false;
+    (void)extended;
 
-    if (out_scancode) {
-        *out_scancode = scancode;
-    }
+    if (out_scancode) *out_scancode = scancode;
 
-    /* Shift tuşları kontrolü */
+    bool is_modifier = false;
     if (scancode == 0x2A || scancode == 0x36) {
         shift_pressed = !released;
+        is_modifier = true;
+    } else if (scancode == 0x1D) {
+        ctrl_pressed = !released;
+        is_modifier = true;
+    } else if (scancode == 0x38) {
+        alt_pressed = !released;
+        is_modifier = true;
+    } else if (scancode == 0x3A) {
+        if (!released) caps_lock = !caps_lock;
+        is_modifier = true;
+    }
+
+    if (is_modifier) {
+        if (out_mods) *out_mods = keyboard_mods();
         return false;
     }
 
-    /* Tuş bırakıldıysa (Release event) karakter üretme */
-    if (released) {
-        return false;
-    }
-
-    /* Caps Lock kontrolü */
-    if (scancode == 0x3A) {
-        caps_lock = !caps_lock;
-        return false;
-    }
-
-    char ch = keymap[scancode];
-    if (ch == '\0') {
-        return false;
-    }
-
-    if (k_isalpha(ch)) {
-        if (shift_pressed ^ caps_lock) {
-            ch = k_toupper(ch);
+    char ch = '\0';
+    if (scancode < 128 && keymap[scancode] != '\0') {
+        ch = keymap[scancode];
+        if (k_isalpha(ch)) {
+            if (shift_pressed ^ caps_lock) ch = k_toupper(ch);
+        } else if (shift_pressed && shift_keymap[scancode] != '\0') {
+            ch = shift_keymap[scancode];
         }
-    } else if (shift_pressed && shift_keymap[scancode] != '\0') {
-        ch = shift_keymap[scancode];
     }
 
-    if (out_char) {
-        *out_char = ch;
-    }
+    if (out_char) *out_char = ch;
+    if (out_pressed) *out_pressed = !released;
+    if (out_mods) *out_mods = keyboard_mods();
     return true;
+}
+
+/* Eski 2-argumanli sozlesme: yalnizca basilma + karakter olaylari. */
+static bool translate_scancode(uint8_t raw_scancode, char *out_char, uint8_t *out_scancode) {
+    bool pressed = false;
+    uint8_t mods = 0;
+    if (!translate_scancode_ex(raw_scancode, out_char, out_scancode, &pressed, &mods))
+        return false;
+    return pressed && out_char != NULL && *out_char != '\0';
 }
 
 /* Ham scancode kancasi (birakma olaylari ve 0xE0 oneki dahil) -- Doom gibi
@@ -172,7 +207,8 @@ static void (*s_raw_hook)(uint8_t raw) = 0;
 void keyboard_set_raw_hook(void (*cb)(uint8_t raw)) { s_raw_hook = cb; }
 
 /* GUI için hem karakteri hem de scancode'u okuyan güvenli döngüsel okuma */
-bool keyboard_try_read_event(char *out_char, uint8_t *out_scancode)
+bool keyboard_try_read_event_ex(char *out_char, uint8_t *out_scancode,
+                                bool *out_pressed, uint8_t *out_mods)
 {
     uint8_t status = inb(KEYBOARD_STATUS_PORT);
     if ((status & KEYBOARD_STATUS_OUTPUT_FULL) == 0) {
@@ -186,7 +222,22 @@ bool keyboard_try_read_event(char *out_char, uint8_t *out_scancode)
 
     uint8_t raw_scancode = inb(KEYBOARD_DATA_PORT);
     if (s_raw_hook) s_raw_hook(raw_scancode);
-    return translate_scancode(raw_scancode, out_char, out_scancode);
+    return translate_scancode_ex(raw_scancode, out_char, out_scancode,
+                                 out_pressed, out_mods);
+}
+
+/* Eski 2-argumanli arayuz: yalnizca basilma + karakter olaylari. */
+bool keyboard_try_read_event(char *out_char, uint8_t *out_scancode)
+{
+    char ch = '\0';
+    uint8_t sc = 0;
+    bool pressed = false;
+    uint8_t mods = 0;
+    if (!keyboard_try_read_event_ex(&ch, &sc, &pressed, &mods)) return false;
+    if (!pressed || ch == '\0') return false;
+    if (out_char) *out_char = ch;
+    if (out_scancode) *out_scancode = sc;
+    return true;
 }
 
 /* Eski kütüphane uyumluluğu için */

@@ -42,16 +42,12 @@ typedef struct {
 /* Kullanici yigini: USER_SPACE_TOP'un (0xF0000000) altinda, guvenli,
  * sabit bir konum. 16KB (4 sayfa) -- basit bir Ring3 test programi icin
  * fazlasiyla yeterli. */
-#define USER_STACK_TOP    0x0FF00000u
-#define USER_STACK_PAGES  4u
+#define USER_STACK_TOP    USER_STACK_TOP_ADDR
+/* M5: kapp_loader ile ayni taban -- 256 KB kullanici yigini. */
+#define USER_STACK_PAGES  (USER_STACK_SIZE / PAGE_SIZE_LOCAL)
 #define PAGE_SIZE_LOCAL   4096u
 
 extern void kserial_write(const char *s);
-extern void enter_usermode(uint32_t entry, uint32_t user_stack_top, uint32_t user_cr3);
-
-extern process_t process_table[MAX_PROCESSES];
-extern process_t *current_process;
-extern uint64_t g_system_ticks;
 
 static void kserial_write_hex(uint32_t v) {
     static const char digits[] = "0123456789ABCDEF";
@@ -61,39 +57,6 @@ static void kserial_write_hex(uint32_t v) {
         v >>= 4;
     }
     kserial_write(buf);
-}
-
-/* Bosta (PROC_STATE_UNUSED) bir process_table slotu ayirir. */
-static process_t *alloc_process_slot(const char *name) {
-    static uint32_t next_pid = 1;
-
-    for (int i = 0; i < MAX_PROCESSES; i++) {
-        if (process_table[i].state == PROC_STATE_UNUSED) {
-            process_t *p = &process_table[i];
-
-            /* k_memset yerine elle sifirlama -- kstring.h'ye bagimliligi
-             * azaltmak icin (bu dosya minimal bagimlilikla yazildi). */
-            uint8_t *raw = (uint8_t *)p;
-            for (size_t b = 0; b < sizeof(process_t); b++) raw[b] = 0;
-
-            p->pid = next_pid++;
-            p->ppid = 0;
-            p->state = PROC_STATE_RUNNING;
-            p->priority = 15;
-            p->start_tick = g_system_ticks;
-            p->associated_win_id = -1;
-
-            int i2 = 0;
-            while (name[i2] != '\0' && i2 < MAX_PROCESS_NAME_LEN - 1) {
-                p->name[i2] = name[i2];
-                i2++;
-            }
-            p->name[i2] = '\0';
-
-            return p;
-        }
-    }
-    return NULL;
 }
 
 int run_elf_from_ramfs(const char *filename) {
@@ -132,6 +95,7 @@ int run_elf_from_ramfs(const char *filename) {
     }
 
     const elf32_ph_t *ph = (const elf32_ph_t *)(file_data + header->e_phoff);
+    uint32_t image_end = 0;
 
     /* 2) TUM PT_LOAD segmentleri icin gereken sayfalari haritala (henuz
      * veri kopyalanmiyor -- once TUM sayfalarin basariyla ayrilabildigini
@@ -145,6 +109,7 @@ int run_elf_from_ramfs(const char *filename) {
 
         uint32_t seg_start = ph[i].p_vaddr & ~(PAGE_SIZE_LOCAL - 1u);
         uint32_t seg_end   = (ph[i].p_vaddr + ph[i].p_memsz + PAGE_SIZE_LOCAL - 1u) & ~(PAGE_SIZE_LOCAL - 1u);
+        if (seg_end > image_end) image_end = seg_end;
 
         for (uint32_t page = seg_start; page < seg_end; page += PAGE_SIZE_LOCAL) {
             /* NOT: butun sayfalar simdilik yazilabilir haritalaniyor --
@@ -171,6 +136,15 @@ int run_elf_from_ramfs(const char *filename) {
         }
     }
 
+    /* M6: ELF imajinin bittigi yerden baslayan dinamik heap. */
+    uint32_t heap_start = (image_end + PAGE_SIZE_LOCAL - 1u) & ~(PAGE_SIZE_LOCAL - 1u);
+    uint32_t heap_limit = USER_STACK_GUARD_ADDR; /* guard page'in basi */
+    if (image_end == 0 || heap_start >= heap_limit) {
+        kserial_write("[ELF] Heap icin adres alani kalmadi.\n");
+        paging_destroy_address_space(dir_phys);
+        return -1;
+    }
+
     /* 4) CR3'u GECICI olarak yeni adres alanina cevirip segment verisini
      * kopyala. Kernel'in kendi kodu/verisi (0..160MB identity-map) HER
      * adres alaninda ortak oldugu icin (paging_create_address_space bunu
@@ -192,29 +166,28 @@ int run_elf_from_ramfs(const char *filename) {
 
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(old_cr3) : "memory");
 
-    /* 5) Process tablosuna kaydet. */
-    process_t *proc = alloc_process_slot(filename);
-    if (proc == NULL) {
-        kserial_write("[ELF] Process tablosu dolu.\n");
+    /* 5) Process tablosuna READY olarak kaydet. Artik Ring3'e buradan
+     * dogrudan atlanmiyor: scheduler bir sonraki tick'te sureci secer,
+     * isr_timer sentetik cerceveyi geri yukleyip iret ile Ring3'e iner. */
+    int pid = process_create_user_ex(filename, header->e_entry,
+                                     USER_STACK_TOP - 16, dir_phys,
+                                     NULL, 0, heap_start, heap_limit);
+    if (pid < 0) {
+        kserial_write("[ELF] Surec olusturulamadi (slot/yigin yok).\n");
         paging_destroy_address_space(dir_phys);
         return -1;
     }
-    proc->page_directory = dir_phys;
-    current_process = proc;
 
     kserial_write("[ELF] '");
     kserial_write(filename);
-    kserial_write("' Ring3'te baslatiliyor (PID ");
-    kserial_write_hex(proc->pid);
+    kserial_write("' kuyruga alindi (PID ");
+    kserial_write_hex((uint32_t)pid);
     kserial_write(", giris noktasi ");
     kserial_write_hex(header->e_entry);
-    kserial_write(")...\n");
+    kserial_write(").\n");
 
-    /* 6) Ring3'e atla. BASARILI olursa BURADAN SONRAKI KOD HIC CALISMAZ --
-     * "donus", syscall_do_exit()'in cagirdigi sonsuz hlt donguesuyle olur
-     * (henuz gercek bir scheduler yok). */
-    enter_usermode(header->e_entry, USER_STACK_TOP - 16, dir_phys);
+    /* 6) Zamanlayiciyi calistir; bir sonraki tick bu sureci baslatir. */
+    process_yield();
 
-    /* Buraya asla ulasilmamali. */
     return 0;
 }

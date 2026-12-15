@@ -29,7 +29,7 @@ def main() -> int:
     generated_dir.mkdir(parents=True, exist_ok=True)
 
     # Desteklenen dosya uzantıları listesi
-    ALLOWED_EXTENSIONS = {".bmp", ".ttf", ".h", ".png", ".wad", ".elf" ,".jpeg"}
+    ALLOWED_EXTENSIONS = {".bmp", ".ttf", ".h", ".png", ".wad", ".elf", ".jpeg", ".kapp"}
 
     # Klasördeki hedef uzantılı tüm dosyaları topluyoruz
     asset_files = [

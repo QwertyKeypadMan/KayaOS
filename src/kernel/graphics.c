@@ -578,6 +578,34 @@ void graphics_draw_pixel(int x, int y, uint32_t color) {
     }
 }
 
+/* M4: 0x00RRGGBB piksel tamponunu kopyalar (canvas). Kaynak satirlar
+ * ardisik kabul edilir; kirpma ve framebuffer format donusumu burada. */
+void graphics_blit_rgb(int x, int y, int w, int h, const uint32_t *pixels) {
+    if (!fb_ready || pixels == NULL || w <= 0 || h <= 0) return;
+
+    int x0 = x, y0 = y;
+    int x1 = x + w, y1 = y + h;
+    if (x0 < clip_x0) x0 = clip_x0;
+    if (y0 < clip_y0) y0 = clip_y0;
+    if (x1 > clip_x1) x1 = clip_x1;
+    if (y1 > clip_y1) y1 = clip_y1;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    uint8_t *target = backbuffer_enabled ? back_buffer : framebuffer;
+    uint32_t bypp = fb_bpp / 8;
+    int copy_w = x1 - x0;
+
+    for (int row = y0; row < y1; row++) {
+        const uint32_t *src = pixels + (size_t)(row - y) * (size_t)w + (size_t)(x0 - x);
+        uint8_t *dst = target + (uint32_t)row * fb_pitch + (uint32_t)x0 * bypp;
+        for (int col = 0; col < copy_w; col++) {
+            write_native_pixel(dst + (uint32_t)col * bypp, pack_color(src[col]));
+        }
+    }
+
+    if (backbuffer_enabled) mark_dirty(x0, y0, x1, y1);
+}
+
 /* ---- 📐 GEOMETRİK İLKEL ÇİZİM MOTORU ---- */
 void graphics_fill_rect(int x, int y, int width, int height, uint32_t color) {
     if (!fb_ready || width <= 0 || height <= 0) return;

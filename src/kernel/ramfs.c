@@ -1,5 +1,6 @@
 
 #include "kernel/ramfs.h"
+#include "kernel/assets.h"
  
 #include "kernel/kstring.h"
  
@@ -232,6 +233,96 @@ void ramfs_init(void)
         "TEXTBOX Metin giriniz...\n"
         "NOTIFY \"Çizim dosyası yüklendi\"\n",
         false);
+
+    /* Ring3 test uygulamasi: derleme sirasinda assets/hello.elf olarak
+     * gomulur ve hem kokte hem /Userspace/Apps altinda gorunur. */
+    const asset_t *hello = asset_find("hello.elf");
+    if (hello != NULL && hello->data != NULL && hello->size > 0) {
+        ramfs_write_binary(0, "/hello.elf", hello->data, hello->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/hello.elf", hello->data, hello->size, false);
+    }
+
+    /* M2: ilk gercek Ring3 uygulamasi (.kapp). */
+    const asset_t *kmon = asset_find("kmon.kapp");
+    if (kmon != NULL && kmon->data != NULL && kmon->size > 0) {
+        ramfs_write_binary(0, "/kmon.kapp", kmon->data, kmon->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/kmon.kapp", kmon->data, kmon->size, false);
+    }
+
+    /* M3: ilk gercek GUI uygulamasi (.kapp). */
+    const asset_t *kpanel = asset_find("kpanel.kapp");
+    if (kpanel != NULL && kpanel->data != NULL && kpanel->size > 0) {
+        ramfs_write_binary(0, "/kpanel.kapp", kpanel->data, kpanel->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/kpanel.kapp", kpanel->data, kpanel->size, false);
+    }
+
+    /* M4: piksel canvas + FreeType cizim demosu. */
+    const asset_t *kcanvas = asset_find("kcanvas.kapp");
+    if (kcanvas != NULL && kcanvas->data != NULL && kcanvas->size > 0) {
+        ramfs_write_binary(0, "/kcanvas.kapp", kcanvas->data, kcanvas->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/kcanvas.kapp", kcanvas->data, kcanvas->size, false);
+    }
+
+    /* M5: kapp Runtime v2 demosu ve spawn/wait test cocugu. */
+    const asset_t *kruntime = asset_find("kruntime.kapp");
+    if (kruntime != NULL && kruntime->data != NULL && kruntime->size > 0) {
+        ramfs_write_binary(0, "/kruntime.kapp", kruntime->data, kruntime->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/kruntime.kapp", kruntime->data, kruntime->size, false);
+    }
+    const asset_t *kchild = asset_find("kchild.kapp");
+    if (kchild != NULL && kchild->data != NULL && kchild->size > 0) {
+        ramfs_write_binary(0, "/kchild.kapp", kchild->data, kchild->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/kchild.kapp", kchild->data, kchild->size, false);
+    }
+
+    /* M6: dinamik bellek (brk/mmap) dogrulama uygulamasi. */
+    const asset_t *kmem = asset_find("kmem.kapp");
+    if (kmem != NULL && kmem->data != NULL && kmem->size > 0) {
+        ramfs_write_binary(0, "/kmem.kapp", kmem->data, kmem->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/kmem.kapp", kmem->data, kmem->size, false);
+    }
+
+    /* M7: demand paging + guard page + paylasimli bellek uygulamasi. */
+    const asset_t *kshm = asset_find("kshm.kapp");
+    if (kshm != NULL && kshm->data != NULL && kshm->size > 0) {
+        ramfs_write_binary(0, "/kshm.kapp", kshm->data, kshm->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/kshm.kapp", kshm->data, kshm->size, false);
+    }
+
+    /* M8 denemesi: Ring3 terminal uygulamasi (salt-okunur prototip). */
+    const asset_t *kterm = asset_find("kterm.kapp");
+    if (kterm != NULL && kterm->data != NULL && kterm->size > 0) {
+        ramfs_write_binary(0, "/kterm.kapp", kterm->data, kterm->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/kterm.kapp", kterm->data, kterm->size, false);
+    }
+
+    /* M2 negatif test dosyalari: .kapp dogrulama yollarini denemek icin.
+     * Gercek uygulama degildir; yalnizca `runapp` hata isleyisini test eder. */
+    static const unsigned char bad_magic_kapp[64] = { 0 };
+    ramfs_write_binary(0, "/bad_magic.kapp", bad_magic_kapp,
+                       sizeof(bad_magic_kapp), false);
+
+    /* Gecerli imza, desteklenmeyen surum (2) -- surum kontrolunu test eder. */
+    static const unsigned char bad_version_kapp[64] = {
+        'K', 'A', 'P', 'P', 2, 0, 1, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+    };
+    ramfs_write_binary(0, "/bad_version.kapp", bad_version_kapp,
+                       sizeof(bad_version_kapp), false);
 }
 
 int ramfs_root(void)

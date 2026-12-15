@@ -1,0 +1,316 @@
+#include "kernel/process.h"
+#include "kernel/gdt.h"
+#include "kernel/paging.h"
+#include "kernel/kstring.h"
+
+extern void *kmalloc(size_t size);
+extern void *kmalloc_aligned(size_t size, size_t alignment);
+extern void kfree(void *ptr);
+extern void kserial_write(const char *s);
+
+#define DEFAULT_TIME_SLICE 10 /* 10 milisaniye (10 tick) kuantum süresi */
+#define KERNEL_THREAD_STACK_SIZE 8192 /* 8 KB yığın */
+
+uint64_t g_system_ticks = 0;
+process_t process_table[MAX_PROCESSES];
+process_t *current_process = NULL;
+static uint32_t g_next_pid = 1;
+
+/* İş parçacığı bittiğinde güvenle kapanmasını sağlayan sarmalayıcı */
+static void thread_exit_wrapper(void) {
+    process_exit(0);
+    while (1) {
+        __asm__ __volatile__("hlt");
+    }
+}
+
+process_t* process_get_current(void) {
+    return current_process;
+}
+
+process_t* process_get(uint32_t pid) {
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (process_table[i].pid == pid && process_table[i].state != PROC_STATE_UNUSED) {
+            return &process_table[i];
+        }
+    }
+    return NULL;
+}
+
+void scheduler_init(void) {
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        process_table[i].pid = 0;
+        process_table[i].state = PROC_STATE_UNUSED;
+        process_table[i].stack_base = NULL;
+        process_table[i].kernel_stack_top = 0;
+        process_table[i].esp = 0;
+        process_table[i].next = NULL;
+    }
+
+    /* PID 0: Şu an çalışan ana Çekirdek & GUI döngüsü */
+    process_table[0].pid = 0;
+    process_table[0].ppid = 0;
+    k_strlcpy(process_table[0].name, "Kernel_GUI", MAX_PROCESS_NAME_LEN);
+    process_table[0].state = PROC_STATE_RUNNING;
+    process_table[0].priority = 0;
+    process_table[0].time_slice = DEFAULT_TIME_SLICE;
+    process_table[0].start_tick = 0;
+    process_table[0].total_ticks_used = 0;
+    process_table[0].page_directory = paging_kernel_directory_phys();
+    process_table[0].kernel_stack_top = gdt_get_syscall_stack_top();
+    process_table[0].associated_win_id = -1;
+
+    current_process = &process_table[0];
+
+    kserial_write("[SCHEDULER] Preemptive Scheduler baslatildi. PID 0 (Kernel_GUI)\n");
+}
+
+/* APIC Timer kesmesi (0x20) tarafından her 1ms'de bir çağrılır */
+uint32_t scheduler_tick(uint32_t current_esp) {
+    g_system_ticks++;
+
+    if (current_process == NULL) {
+        return current_esp;
+    }
+
+    /* 1. Uyuyan süreçleri kontrol et ve uyandır */
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (process_table[i].state == PROC_STATE_SLEEPING) {
+            if (g_system_ticks >= process_table[i].wake_tick) {
+                process_table[i].state = PROC_STATE_READY;
+            }
+        }
+    }
+
+    current_process->total_ticks_used++;
+
+    /* 2. Aktif sürecin zaman dilimini (Quantum) kontrol et */
+    if (current_process->state == PROC_STATE_RUNNING) {
+        if (current_process->time_slice > 0) {
+            current_process->time_slice--;
+            if (current_process->time_slice > 0) {
+                return current_esp; /* Henüz kuantumu dolmadı, devam et */
+            }
+        }
+        current_process->state = PROC_STATE_READY;
+        current_process->time_slice = DEFAULT_TIME_SLICE;
+    }
+
+    /* Mevcut sürecin yığın durumunu sakla */
+    current_process->esp = current_esp;
+
+    /* 3. Sıradaki READY süreci seç (Round-Robin) */
+    int current_idx = 0;
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (&process_table[i] == current_process) {
+            current_idx = i;
+            break;
+        }
+    }
+
+    int next_idx = -1;
+    for (int i = 1; i <= MAX_PROCESSES; i++) {
+        int idx = (current_idx + i) % MAX_PROCESSES;
+        if (process_table[idx].state == PROC_STATE_READY) {
+            next_idx = idx;
+            break;
+        }
+    }
+
+    if (next_idx == -1) {
+        /* Başka hazır süreç yoksa ve mevcut süreç hala READY ise devam et */
+        if (current_process->state == PROC_STATE_READY) {
+            current_process->state = PROC_STATE_RUNNING;
+            return current_esp;
+        }
+        /* Aksi halde PID 0 (Kernel_GUI)'e dön */
+        next_idx = 0;
+    }
+
+    process_t *next_proc = &process_table[next_idx];
+    next_proc->state = PROC_STATE_RUNNING;
+    next_proc->time_slice = DEFAULT_TIME_SLICE;
+    current_process = next_proc;
+
+    /* 4. Sayfa dizini (CR3) değişimi gerekiyorsa yap */
+    if (next_proc->page_directory != 0 && next_proc->page_directory != paging_kernel_directory_phys()) {
+        paging_switch_directory(next_proc->page_directory);
+    }
+
+    /* 5. TSS esp0 (Ring3'ten Ring0'a dönüş stack'i) güncelle */
+    if (next_proc->kernel_stack_top != 0) {
+        tss_set_kernel_stack(next_proc->kernel_stack_top);
+    }
+
+    return next_proc->esp;
+}
+
+int process_create_kernel_thread(const char *name, void (*entry_point)(void)) {
+    int slot = -1;
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        if (process_table[i].state == PROC_STATE_UNUSED) {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot == -1) return -1; /* Tablo dolu */
+
+    uint8_t *stack = (uint8_t *)kmalloc_aligned(KERNEL_THREAD_STACK_SIZE, 16);
+    if (!stack) return -2;
+
+    k_memset(stack, 0, KERNEL_THREAD_STACK_SIZE);
+    uint32_t stack_top = (uint32_t)(stack + KERNEL_THREAD_STACK_SIZE);
+
+    /*
+     * Sahte kesme çerçevesi oluştur:
+     * isr_timer.asm'in beklediği ters sıra:
+     * [EFLAGS] [CS] [EIP] [EAX..EDI (pushad: 8 dwords)] [DS, ES, FS, GS (4 dwords)]
+     */
+    uint32_t *sp = (uint32_t *)stack_top;
+
+    /* Eğer fonksiyon dönerse thread_exit_wrapper'a gitsin */
+    *(--sp) = (uint32_t)thread_exit_wrapper;
+
+    /* iret donanım çerçevesi */
+    *(--sp) = 0x0202;                /* EFLAGS (IF=1, Reserved Bit 1=1) */
+    *(--sp) = 0x08;                  /* CS (Kernel Code Segment) */
+    *(--sp) = (uint32_t)entry_point; /* EIP (Başlangıç adresi) */
+
+    /* pushad çerçevesi (8 dwords: EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI) */
+    for (int i = 0; i < 8; i++) {
+        *(--sp) = 0;
+    }
+
+    /* Segmentler: DS, ES, FS, GS (0x10 = Kernel Data Segment) */
+    *(--sp) = 0x10; /* DS */
+    *(--sp) = 0x10; /* ES */
+    *(--sp) = 0x10; /* FS */
+    *(--sp) = 0x10; /* GS */
+
+    process_t *proc = &process_table[slot];
+    proc->pid = g_next_pid++;
+    proc->ppid = 0;
+    k_strlcpy(proc->name, (name != NULL) ? name : "kthread", MAX_PROCESS_NAME_LEN);
+    proc->state = PROC_STATE_READY;
+    proc->priority = 0;
+    proc->time_slice = DEFAULT_TIME_SLICE;
+    proc->start_tick = g_system_ticks;
+    proc->total_ticks_used = 0;
+    proc->page_directory = paging_kernel_directory_phys();
+    proc->stack_base = stack;
+    proc->kernel_stack_top = stack_top;
+    proc->esp = (uint32_t)sp;
+    proc->associated_win_id = -1;
+
+    kserial_write("[SCHEDULER] Yeni Kernel Thread olusturuldu: ");
+    kserial_write(proc->name);
+    kserial_write("\n");
+
+    return (int)proc->pid;
+}
+
+void process_yield(void) {
+    if (current_process != NULL) {
+        current_process->time_slice = 0;
+    }
+    /* Donanımsal veya yazılımsal timer kesmesini tetikle */
+    __asm__ __volatile__("int $0x20");
+}
+
+void process_sleep(uint32_t ms) {
+    if (current_process == NULL) return;
+
+    current_process->wake_tick = g_system_ticks + ms;
+    current_process->state = PROC_STATE_SLEEPING;
+    process_yield();
+}
+
+void process_exit(int code) {
+    if (current_process == NULL) return;
+
+    /* PID 0 (Kernel_GUI) kapanamaz */
+    if (current_process->pid == 0) {
+        while (1) {
+            __asm__ __volatile__("hlt");
+        }
+    }
+
+    current_process->state = PROC_STATE_ZOMBIE;
+    kserial_write("[SCHEDULER] Surec sonlandi (PID: ");
+    char buf[12];
+    int i = 11;
+    buf[11] = '\0';
+    uint32_t p = current_process->pid;
+    if (p == 0) {
+        kserial_write("0");
+    } else {
+        while (p > 0 && i > 0) { buf[--i] = (char)('0' + (p % 10)); p /= 10; }
+        kserial_write(&buf[i]);
+    }
+    kserial_write(")\n");
+
+    (void)code;
+    process_yield();
+}
+
+int kprocess_kill(uint32_t pid) {
+    if (pid == 0) return -1; /* Kernel sonlandırılamaz */
+
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (process_table[i].pid == pid && process_table[i].state != PROC_STATE_UNUSED) {
+            process_table[i].state = PROC_STATE_ZOMBIE;
+            if (process_table[i].stack_base) {
+                kfree(process_table[i].stack_base);
+                process_table[i].stack_base = NULL;
+            }
+            if (current_process && current_process->pid == pid) {
+                process_yield();
+            }
+            return 0;
+        }
+    }
+    return -2;
+}
+
+int kprocess_suspend(uint32_t pid) {
+    if (pid == 0) return -1;
+
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (process_table[i].pid == pid && 
+            (process_table[i].state == PROC_STATE_RUNNING || process_table[i].state == PROC_STATE_READY)) {
+            process_table[i].state = PROC_STATE_SUSPENDED;
+            if (current_process && current_process->pid == pid) {
+                process_yield();
+            }
+            return 0;
+        }
+    }
+    return -2;
+}
+
+int kprocess_resume(uint32_t pid) {
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (process_table[i].pid == pid && process_table[i].state == PROC_STATE_SUSPENDED) {
+            process_table[i].state = PROC_STATE_READY;
+            return 0;
+        }
+    }
+    return -2;
+}
+
+int kprocess_set_priority(uint32_t pid, uint32_t new_priority) {
+    if (new_priority > 31) return -1;
+
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (process_table[i].pid == pid && process_table[i].state != PROC_STATE_UNUSED) {
+            process_table[i].priority = new_priority;
+            return 0;
+        }
+    }
+    return -2;
+}
+
+void syscall_do_exit(uint32_t exit_code) {
+    process_exit((int)exit_code);
+}

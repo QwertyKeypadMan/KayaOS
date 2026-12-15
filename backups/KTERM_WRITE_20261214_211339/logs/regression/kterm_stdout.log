@@ -1,0 +1,50 @@
+--- Faz 1: kterm.kapp acilisi ---
+  kterm.kapp acildi                      OK
+  start logu                             OK
+  pencere aksani: (223, 223, 618)
+  pencere aksani (618px)                 OK
+--- Faz 2: salt-okunur komutlar ---
+  help                                   OK
+  help cikti                             OK
+  pwd                                    OK
+  pwd cikti                              OK
+  cd                                     OK
+  cd /Userspace/Data                     OK
+  prompt/cwd guncellendi                 OK
+  ls                                     OK
+  ls cikti                               OK
+  cat                                    OK
+  cat motd                               OK
+  cat mutlak yol                         OK
+  cat README cikti                       OK
+  tree                                   OK
+  tree cikti                             OK
+  echo                                   OK
+  echo cikti                             OK
+  version                                OK
+  version cikti                          OK
+  bilinmeyen komut                       OK
+  hata kodu -1                           OK
+  clear                                  OK
+  clear sonrasi bos                      OK
+--- Faz 3: runapp ile alt uygulama ---
+  runapp spawn                           OK
+  kpanel acildi                          OK
+  kpanel kapatildi                       OK
+--- Faz 4: exit ile kapanis ---
+  exit komutu                            OK
+  pencere kapandi                        OK
+  cikis kodu 0                           OK
+--- Faz 5: 3 kez ac/kapat ---
+  stress 1/3                             OK
+  stress 2/3                             OK
+  stress 3/3                             OK
+
+--- SONUC ---
+acilis/kapanis     : 5/5
+kterm READY/exit   : 4/4
+kod 0 cikis        : 5
+PANIC / page fault : 0 / 0
+dump1              : 2359312 bayt
+
+kterm TEST: PASS

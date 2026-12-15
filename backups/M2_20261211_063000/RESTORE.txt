@@ -1,0 +1,83 @@
+KAYAOS - M2 GERI DONUS (RESTORE) TALIMATI
+==========================================
+Tarih: 2026-12-11 06:30 (yerel)
+Kapsam: M2 = .kapp uygulama formati + libkaya + ilk gercek Ring3 uygulamasi (kmon)
+
+Bu klasor, M2 sirasinda DEGISTIRILEN dosyalarin M2 oncesi hallerini icerir.
+Yeni eklenen dosyalarin listesi de asagidadir (geri donus icin silinmeleri yeterli).
+
+-----------------------------------------------------------------------------
+1) DEGISTIRILEN DOSYALAR (yedekten geri kopyala)
+-----------------------------------------------------------------------------
+Makefile
+    -> Makefile
+src/kernel/kterm.c
+    -> src/kernel/kterm.c
+src/kernel/ramfs.c
+    -> src/kernel/ramfs.c
+src/kernel/syscalls.c
+    -> src/kernel/syscalls.c
+src/kernel/process.c
+    -> src/kernel/process.c
+src/generated/assets.c
+    -> src/generated/assets.c
+tools/embed_assets.py
+    -> tools/embed_assets.py
+
+Geri yukleme komutu (WSL, depo kokunde):
+    B=backups/M2_20261211_063000
+    cp $B/Makefile Makefile
+    cp $B/src/kernel/kterm.c src/kernel/kterm.c
+    cp $B/src/kernel/ramfs.c src/kernel/ramfs.c
+    cp $B/src/kernel/syscalls.c src/kernel/syscalls.c
+    cp $B/src/kernel/process.c src/kernel/process.c
+    cp $B/src/generated/assets.c src/generated/assets.c
+    cp $B/tools/embed_assets.py tools/embed_assets.py
+
+-----------------------------------------------------------------------------
+2) YENI EKLENEN DOSYALAR (M2 ile geldi; geri donuste silinebilir)
+-----------------------------------------------------------------------------
+include/kernel/kapp.h              (.kapp v1 baslik/segment tanimlari)
+src/kernel/kapp_loader.c           (.kapp dogrulama + yukleme + Ring3 surec)
+include/kaya/libkaya.h             (Ring3 kullanici kutuphanesi basligi)
+userspace/libkaya/libkaya.c        (syscall sarmalayicilari, printf, FS/console)
+userspace/apps/kmon/kmon.c         (ilk gercek Ring3 uygulamasi)
+userspace/apps/kmon/crt0.asm
+userspace/apps/kmon/app.ld
+userspace/apps/kmon/Makefile
+userspace/apps/kmon/bin/           (derleme ciktisi; silinebilir)
+tools/mkkapp.py                    (ELF32 -> .kapp paketleyici)
+assets/kmon.kapp                   (uretilen paket; make apps ile yeniden uretilir)
+src/generated/assets.c             (kmon.kapp gomulmesi icin yeniden uretildi)
+
+Not: src/generated/assets.c yedege de alindi; yeni surumunde kmon.kapp da gomulu.
+
+-----------------------------------------------------------------------------
+3) DAVRANIS DEGISIKLIKLERI (ozet)
+-----------------------------------------------------------------------------
+- syscalls.c: HANDLE_PROCESS_USER (4) eklendi (eax==1 SYS_EXIT ile cakismasin diye).
+- syscalls.c: CON_ACT_SET_CURSOR (304) ve CON_ACT_PRINT_LINE (305) eklendi.
+- syscalls.c: FS_ACT_SEEK (404) yonlendirmesi eklendi; _open'da O_TRUNC destegi.
+- kterm.c: `runapp <dosya.kapp>` komutu; kterm_print_line() disa acildi.
+- ramfs.c: /kmon.kapp, /Userspace/Apps/kmon.kapp ve iki negatif test dosyasi
+  (/bad_magic.kapp, /bad_version.kapp) RAMFS'e yaziliyor.
+- process.c: surec sonlandirma seri loguna cikis kodu eklendi.
+- Makefile: `make apps` hedefi (hello + kmon derle, .kapp paketle, asset gom).
+- embed_assets.py: .kapp uzantisi desteklenen varliklara eklendi.
+
+-----------------------------------------------------------------------------
+4) M2 SONRASI DOGRULAMA (kaynak koddan dogrulanmis)
+-----------------------------------------------------------------------------
+- `make apps` -> userspace/apps/kmon/bin/kmon.elf (tek PT_LOAD) ve
+  assets/kmon.kapp (surum 1, 1 segment, giris 0xA000000) uretildi.
+- `make all` + `make iso` basarili.
+- QEMU seri log: 5x `runapp /kmon.kapp` -> 5 kuyruk, 5 surec, 5 kez kod 0.
+- 2x `runelf /hello.elf` -> M1 ELF yolu bozulmadi (kod 42, hello'nun kendi cikisi).
+- Negatif test: /bad_magic.kapp -> "Gecersiz imza", /bad_version.kapp ->
+  "Desteklenmeyen surum"; ikisinde de surec olusmadi, PANIC/page fault yok.
+- kmon, RAMFS'e yazdigi /kmon.txt'yi Ring3'ten geri okuyup bayt karsilastirmasi
+  yapiyor; uyusmazsa 14/15/16 cikis kodu ile sonlanir. Testte kod 0.
+- Ekran goruntusu: terminal gecmisinde kmon raporu + "geri okunarak dogrulandi"
+  satiri; GUI/duvar kagidi/dock bozulmadi.
+
+Bu dosya bir ONAY degildir; sadece geri donus icin teknik kayittir.

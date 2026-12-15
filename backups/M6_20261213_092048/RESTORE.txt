@@ -1,0 +1,202 @@
+M6 -- mmap/brk + gercek dinamik heap
+====================================
+Tarih      : 2026-12-13
+Durum      : TAMAM (M6 kabul testi PASS; M3/M4/M5 regresyonu PASS)
+ISO        : build/kayaos.iso (M6 derlemesi)
+Test kaniti: backups/M6_20261213_092048/logs/
+
+-----------------------------------------------------------------------------
+1. TAMAMLANAN OZELLIKLER (kaynak koddan dogrulanmis)
+-----------------------------------------------------------------------------
+1.1 brk tabanli dinamik heap (cekirdek)
+    - process_t: heap_start / heap_brk / heap_limit.
+    - .kapp yukleyici: heap_start = segment imajinin bittigi ilk sayfa;
+      heap_limit = kullanici yigininin bir sayfa alti.
+      Ornek log: "[KAPP] heap 0x0A004000 - 0x0FEBF000"
+    - SYS_ACT_BRK = 106:
+        * new_brk = 0  -> mevcut break'i dondurur (sorgu)
+        * buyutme      -> eksik sayfalari frame_alloc + sifirlayarak haritalar
+        * kucultme     -> serbest kalan sayfalari unmap eder, frame'leri iade eder
+    - Sayfa haritalama idempotent: zaten haritali sayfa icin yeni frame
+      ayrilmaz (M6 oncesi olasi frame sizintisi da kapandi).
+    - Aktif kullanici adres alaninda invlpg: yeni PTE'ler icin TLB temizligi
+      yapiliyor (M6 oncesi yalnizca kernel dizini icin yapiliyordu).
+
+1.2 kullanici heap'i artik statik degil (libkaya)
+    - 1 MiB'lik g_kaya_heap[] dizisi KALDIRILDI.
+    - Ilk malloc'ta kaya_brk(0) ile taban alinir; ihtiyac halinde
+      KAYA_HEAP_GROW = 64 KiB'lik dilimlerle brk buyutulur.
+    - first-fit + split + free/coalescing korunuyor.
+    - kaya_heap_trim(): son bos blok >= 64 KiB ise brk'yi geri kucultur.
+    - kaya_heap_total() artik gercek brk - heap_start degerini dondurur.
+    - Yan etki: uygulama .bss'i ~1 MiB kuculdu. Ornekler:
+        kpanel.kapp  image_end 0x0A00C4D8  (~50 KB)
+        kruntime.kapp image_end 0x0A0036B8 (~14 KB)
+        kmem.kapp    image_end 0x0A003BF8  (~15 KB)
+
+1.3 Anonim mmap / munmap
+    - SYS_ACT_MMAP = 107, SYS_ACT_MUNMAP = 108.
+    - Adres alani: 0x70000000'dan 0x10000000'a dogru asagi buyur.
+      (0x80000000 altinda tutuldu; syscall int donusu negatif gorunmesin.)
+    - Her cagri sayfa hizali, sifir dolu anonim bolge dondurur.
+    - Surec basina en fazla MAX_USER_VMAS = 16 bolge; adresler azalan
+      sirali tutulur, bosluklar ilk-uygun ile yeniden kullanilir.
+    - munmap yalnizca tam bolge (addr + hizali size) eslesmesini kabul eder;
+      sayfalari unmap eder, frame'leri iade eder.
+    - Kanit: mmap addr=0x6FFC0000 size=262144 zero=ok
+            munmap rc=0, ayni adres yeniden kullanildi (same=1)
+
+1.4 Bellek muhasebesi
+    - SYS_ACT_MEM_INFO = 109: heap_start, heap_brk, heap_limit, mmap_top,
+      mmap_bytes, user_pages.
+    - user_pages brk ve mmap sayfalarinda artar/azalir; surec kapaninca
+      paging_destroy_address_space tum frame'leri zaten iade eder.
+
+1.5 libkaya API'si
+    - kaya_brk(uint32_t new_brk)
+    - kaya_mmap(size_t) / kaya_munmap(void*, size_t)
+    - kaya_mem_info(kaya_mem_info_t*)
+    - kaya_heap_trim()
+    - KAYA_SYS_BRK/MMAP/MUNMAP/MEM_INFO ve KAYA_MAP_ANON sabitleri.
+
+1.6 Duzeltilen hex bicimlendirme hatasi
+    - kaya_xtoa() en anlamsiz nibble'i basa yaziyordu (0x0A004000 ->
+      0x000400A0). Artik dogru sirada; M6 teşhis loglari gercek adresleri
+      gosteriyor.
+
+-----------------------------------------------------------------------------
+2. KISMI / SINIRLI OZELLIKLER
+-----------------------------------------------------------------------------
+- brk/mmap sayfalari EAGER ayrilir ve sifirlanir; talep uzerine (demand
+  paging) degil. Buyuk brk tek seferde tum sayfalari fiziksel olarak alir.
+- Heap ust siniri yigina kadar (~95 MB): 0x0A004000 - 0x0FEBF000.
+- mmap sanal araligi 0x10000000 - 0x70000000; tek cagride en fazla 256 MB,
+  surec basina 16 VMA. Dosya destekli/paylasimli mmap yok; yalnizca anonim.
+- munmap yalnizca tam bolge eslesmesiyle calisir (kismi unmap yok).
+- malloc hala brk kullanir; buyuk tahsisler icin otomatik mmap yok.
+- Heap kucultme otomatik degil; uygulama kaya_heap_trim() cagirir. Yalnizca
+  son (tail) bos blok geri verilir; ortadaki bosluklar brk'yi kucultmez.
+- Guard page, mprotect, mremap, COW/fork, shared memory yok.
+- Fiziksel frame bitmap'i 512 MB'a kadar izler; identity-map 160 MB.
+  Frame'ler 160 MB'in uzerinden ayrilir (QEMU -m 2048 ile test edildi).
+- process_t buyudu (heap alanlari + 16 VMA). .kapp dosya formati (kapp.h)
+  degismedi; ancak libkaya/process.h ile derlenen tum uygulamalar yeniden
+  derlendi. Eski M5 .kapp'lari calisabilir ama yeni API'leri icermez.
+
+-----------------------------------------------------------------------------
+3. PLANLANMIS (M6 kapsaminda YOK)
+-----------------------------------------------------------------------------
+- Demand paging / sayfa hatasi uzerine otomatik haritalama, guard page.
+- Dosya destekli mmap, MAP_SHARED, mprotect, mremap, kismi munmap.
+- malloc'un buyuk bloklar icin otomatik mmap kullanmasi ve otomatik trim.
+- 16'dan fazla VMA, 64-bit adres alani, ASLR.
+- Swap/overcommit, coklu surec paylasimli bellek.
+- AHCI/disk entegrasyonu (proje karari: RAMFS modeli korunuyor).
+
+-----------------------------------------------------------------------------
+4. DEGISEN DOSYALAR (M6 oncesi yedek: bu klasorun kok agaci)
+-----------------------------------------------------------------------------
+Makefile
+include/kernel/process.h
+include/kernel/paging.h
+include/kaya/libkaya.h
+src/kernel/process.c
+src/kernel/paging.c
+src/kernel/kapp_loader.c
+src/kernel/elf_loader.c
+src/kernel/syscalls.c
+src/kernel/ramfs.c
+userspace/libkaya/libkaya.c
+
+YENI DOSYALAR
+userspace/apps/kmem/Makefile
+userspace/apps/kmem/crt0.asm
+userspace/apps/kmem/app.ld
+userspace/apps/kmem/kmem.c
+
+URETILEN (derleme ciktilari)
+assets/kmem.kapp
+src/generated/assets.c  ("make apps" ile yeniden uretilir)
+
+NOT: userspace/apps/kruntime yalnizca karsilastirma amaciyla yedeklendi;
+M6'da degistirilmedi.
+
+-----------------------------------------------------------------------------
+5. TEST SONUCLARI (final M6 ISO'su)
+-----------------------------------------------------------------------------
+M6 kabul testi (m6_test.py):
+  kmem acildi / testler bitti        OK
+  meminfo                            OK
+  heap sifir baslangic               OK
+  heap 1.5 MB buyume (24 x 64 KiB)   OK
+  heap desen (tum sayfalar)          OK
+  free/coalescing (used=0, blocks=1) OK
+  brk trim (returned=1573248, total=0) OK
+  realloc (32K -> 96K, veri korundu) OK
+  blok reuse (ayni adres)            OK
+  mmap 256 KiB, sifir sayfa          OK
+  mmap desen                         OK
+  munmap + adres yeniden kullanimi   OK
+  q ile kapanis (kod 0)              OK
+  5x ac/kapat stres                  OK
+  kpanel/kcanvas/kruntime regresyonu OK
+  acilis/kapanis                     : 9/9
+  PANIC / page fault / OOM           : 0 / 0 / 0
+  sonuc                              : M6 TEST: PASS
+
+M5 regresyonu (m5_test.py, final ISO):
+  argv/heap/stat/readdir/klavye/fare/spawn/wait/stres  -> PASS
+M3 regresyonu (m3_test.py, final ISO):
+  22/22 ac/kapat, 22 kod 0, fare/tus olaylari          -> PASS
+M4 regresyonu (m4_test.py, final ISO):
+  12/12 ac/kapat, canvas desenleri/tik                 -> PASS
+
+Onemli log satirlari (m6_serial.log):
+  [KAPP] heap 0x0A004000 - 0x0FEBF000
+  [M6] meminfo heap=0x0A004000 brk=0x0A004000 limit=0x0FEBF000 mmap_top=0x70000000
+  [M6] heap grow total=1573248 blocks=24 used=1572864 chunks=24
+  [M6] heap free used=0 blocks=1
+  [M6] trim returned=1573248 total=0
+  [M6] mmap addr=0x6FFC0000 size=262144 zero=ok
+  [M6] mmap unmap rc=0
+  [M6] mmap reuse addr=0x6FFC0000 same=1
+  [M6] PASS
+
+Loglar ve betikler:
+  backups/M6_20261213_092048/logs/m6_serial.log
+  backups/M6_20261213_092048/logs/m6-1.ppm
+  backups/M6_20261213_092048/logs/m3_test.py
+  backups/M6_20261213_092048/logs/m4_test.py
+  backups/M6_20261213_092048/logs/m5_test.py
+  backups/M6_20261213_092048/logs/m6_test.py
+  backups/M3_20261211_072000/logs/  (final ISO ile yeniden kosuldu)
+  backups/M4_20261212_081500/logs/  (final ISO ile yeniden kosuldu)
+  backups/M5_20261212_093000/logs/  (final ISO ile yeniden kosuldu)
+
+-----------------------------------------------------------------------------
+6. TAM GERI DONUS (M6 oncesi duruma)
+-----------------------------------------------------------------------------
+WSL Ubuntu icinde:
+
+  cd /mnt/c/Users/armutt/Downloads/OS-main/OS-main
+
+  # 1) Degisen dosyalari yedekten geri yukle
+  cp backups/M6_20261213_092048/Makefile Makefile
+  cp -a backups/M6_20261213_092048/include/. include/
+  cp -a backups/M6_20261213_092048/src/. src/
+  cp -a backups/M6_20261213_092048/userspace/. userspace/
+
+  # 2) M6 ile eklenen dosyalari kaldir
+  rm -rf userspace/apps/kmem
+  rm -f assets/kmem.kapp
+
+  # 3) Yeniden derle
+  make apps && make all && make iso
+
+Notlar:
+- src/generated/assets.c yedek agacinda yoktur; "make apps" onu yeniden
+  uretir. M6 oncesi surum icin M5 yedegindeki src/generated/assets.c
+  kullanilabilir.
+- process_create_user_ex imzasi M6'da degisti; kismi geri donus yapmayin,
+  yukaridaki dosya grubunu birlikte geri yukleyin.
+- Depo git deposu degildir; tek geri donus yolu backups/ agacidir.

@@ -667,12 +667,16 @@ struct gui_window;
 typedef void (*gui_draw_cb_t)(struct gui_window *win, int cx, int cy, int cw, int ch);
 
 typedef void (*gui_key_cb_t)(int win_id, char ch, uint8_t scancode);
+typedef void (*gui_key_ex_cb_t)(int win_id, char ch, uint8_t scancode,
+                                int pressed, uint8_t mods);
 typedef void (*gui_close_cb_t)(int win_id);
 typedef void (*gui_mouse_cb_t)(int win_id, int x, int y, uint8_t buttons);
 
 static gui_key_cb_t   g_key_callbacks[GUI_MAX_WINDOWS]   = { NULL };
+static gui_key_ex_cb_t g_key_ex_callbacks[GUI_MAX_WINDOWS] = { NULL };
 static gui_close_cb_t g_close_callbacks[GUI_MAX_WINDOWS] = { NULL };
 static gui_mouse_cb_t g_mouse_callbacks[GUI_MAX_WINDOWS] = { NULL };
+static gui_mouse_cb_t g_mouse_move_callbacks[GUI_MAX_WINDOWS] = { NULL };
 
 static gui_window_t windows[GUI_MAX_WINDOWS];
 static int z_order[GUI_MAX_WINDOWS];
@@ -736,6 +740,12 @@ static int clampi(int v, int lo, int hi) {
 void gui_set_mouse_callback(int win_id, gui_mouse_cb_t cb) {
     if (win_id >= 0 && win_id < GUI_MAX_WINDOWS) {
         g_mouse_callbacks[win_id] = cb;
+    }
+}
+
+void gui_set_mouse_move_callback(int win_id, gui_mouse_cb_t cb) {
+    if (win_id >= 0 && win_id < GUI_MAX_WINDOWS) {
+        g_mouse_move_callbacks[win_id] = cb;
     }
 }
 
@@ -1404,9 +1414,21 @@ void gui_set_key_callback(int win_id, gui_key_cb_t cb) {
     }
 }
 
+void gui_set_key_ex_callback(int win_id, gui_key_ex_cb_t cb) {
+    if (win_id >= 0 && win_id < GUI_MAX_WINDOWS) {
+        g_key_ex_callbacks[win_id] = cb;
+    }
+}
+
 void gui_set_close_callback(int win_id, gui_close_cb_t cb) {
     if (win_id >= 0 && win_id < GUI_MAX_WINDOWS) {
         g_close_callbacks[win_id] = cb;
+    }
+}
+
+void gui_window_set_user_data(int win_id, void *data) {
+    if (win_id >= 0 && win_id < GUI_MAX_WINDOWS) {
+        windows[win_id].user_data = data;
     }
 }
 
@@ -1517,7 +1539,9 @@ void close_window(int idx) {
         g_close_callbacks[idx] = NULL;
     }
     g_key_callbacks[idx] = NULL;
+    g_key_ex_callbacks[idx] = NULL;
     g_mouse_callbacks[idx] = NULL;
+    g_mouse_move_callbacks[idx] = NULL;
 
     g_win_extra[idx].is_minimized = false;
     g_win_extra[idx].is_maximized = false;
@@ -1562,15 +1586,24 @@ int gui_top_window_id(void) {
     return (window_count > 0) ? z_order[window_count - 1] : -1;
 }
 
-void gui_dispatch_key(char ch, uint8_t scancode) {
+void gui_dispatch_key_ex(char ch, uint8_t scancode, int pressed, uint8_t mods) {
     if (window_count <= 0) return;
 
     int active_win_id = z_order[window_count - 1];
-    if (active_win_id >= 0 && active_win_id < GUI_MAX_WINDOWS) {
-        if (windows[active_win_id].open && g_key_callbacks[active_win_id] != NULL) {
-            g_key_callbacks[active_win_id](active_win_id, ch, scancode);
-        }
+    if (active_win_id < 0 || active_win_id >= GUI_MAX_WINDOWS) return;
+    if (!windows[active_win_id].open) return;
+
+    /* Genisletilmis kanca varsa onu kullan (kwin.c). Yoksa eski kanca
+     * yalnizca basilma + karakter olaylari icin cagrilir. */
+    if (g_key_ex_callbacks[active_win_id] != NULL) {
+        g_key_ex_callbacks[active_win_id](active_win_id, ch, scancode, pressed, mods);
+    } else if (pressed && ch != '\0' && g_key_callbacks[active_win_id] != NULL) {
+        g_key_callbacks[active_win_id](active_win_id, ch, scancode);
     }
+}
+
+void gui_dispatch_key(char ch, uint8_t scancode) {
+    gui_dispatch_key_ex(ch, scancode, 1, 0);
 }
 
 static void set_title(gui_window_t *win, const char *text) {
@@ -1912,6 +1945,18 @@ void ui_draw_text_bold(const char *text, int x, int y,
         return;
     }
     ui_draw_text(text, x, y, foreground, background, font_size);
+}
+
+int ui_text_width(const char *text, float font_size) {
+    if (text == NULL || font_size <= 0.0f) return 0;
+    if (g_ui_font >= 0) {
+        return kayaos_ft_text_width(g_ui_font, text, font_size);
+    }
+    int scale = (int)(font_size / 8.0f + 0.5f);
+    if (scale < 1) scale = 1;
+    int n = 0;
+    while (text[n] != '\0') n++;
+    return n * 8 * scale;
 }
 
 static int scan_desktop_apps(start_menu_item_t *out, int max_items) {
@@ -2280,31 +2325,77 @@ static void draw_notification(void) {
         COLOR_TEXT_MAIN, graphics_rgb(22, 25, 34), 13.0f);
 }
 
-static void draw_traffic_lights(int x, int y, int mouse_x, int mouse_y, bool focused) {
-    uint32_t cols[3] = { graphics_rgb(255, 95, 87), graphics_rgb(254, 188, 46), graphics_rgb(40, 200, 64) };
-    uint32_t edge[3] = { graphics_rgb(210, 66, 58), graphics_rgb(206, 146, 28), graphics_rgb(26, 156, 46) };
-    uint32_t off = graphics_rgb(64, 69, 84);
+/* =========================================================================
+ * PENCERE KONTROLLERI -- sag ustte TUP (hap) seklinde 3 dugme: [ - ][ [] ][ x ]
+ * Cizim ve tiklama ayni geometriyi kullanir (window_ctrl_hit).
+ * ========================================================================= */
+#define GUI_CTRL_SEG_W   26
+#define GUI_CTRL_H       20
+#define GUI_CTRL_PAD_R    9
+#define GUI_CTRL_COUNT    3
 
-    int cy = y + GUI_TITLEBAR_HEIGHT / 2;
-    bool group_hover = (mouse_x >= x + 4 && mouse_x < x + 64 && mouse_y >= cy - 10 && mouse_y < cy + 10);
+static int ctrl_tube_x(int win_x, int win_w) {
+    return win_x + win_w - GUI_CTRL_PAD_R - GUI_CTRL_COUNT * GUI_CTRL_SEG_W;
+}
 
-    for (int i = 0; i < 3; i++) {
-        int cx = x + 14 + (i * 18);
-        bool lit = focused || group_hover;
+/* 0 = yok, 1 = simge durumuna kucult, 2 = buyut/geri al, 3 = kapat */
+static int window_ctrl_hit(int win_x, int win_y, int win_w, int mx, int my) {
+    int tx = ctrl_tube_x(win_x, win_w);
+    if (my < win_y + 1 || my >= win_y + GUI_TITLEBAR_HEIGHT) return 0;
+    if (mx < tx || mx >= tx + GUI_CTRL_COUNT * GUI_CTRL_SEG_W) return 0;
+    return 1 + (mx - tx) / GUI_CTRL_SEG_W;
+}
 
-        fill_rounded_rect_alpha(cx - 6, cy - 6, 12, 12, 6, lit ? cols[i] : off, 255);
-        graphics_stroke_rounded_rect(cx - 6, cy - 6, 12, 12, 6, 1, lit ? edge[i] : graphics_rgb(50, 54, 68), 255);
+static void draw_window_controls(int x, int y, int w, int mouse_x, int mouse_y,
+                                  bool focused, bool maximized) {
+    int tx = ctrl_tube_x(x, w);
+    int ty = y + (GUI_TITLEBAR_HEIGHT - GUI_CTRL_H) / 2 + 1;
+    int tw = GUI_CTRL_COUNT * GUI_CTRL_SEG_W;
+    int cy = ty + GUI_CTRL_H / 2;
+    int hover = window_ctrl_hit(x, y, w, mouse_x, mouse_y);
 
-        if (group_hover) {
-            uint32_t gl = graphics_rgb(62, 22, 18);
-            if (i == 0) {
-                graphics_draw_line(cx - 2, cy - 2, cx + 2, cy + 2, gl);
-                graphics_draw_line(cx + 2, cy - 2, cx - 2, cy + 2, gl);
-            } else if (i == 1) {
-                graphics_draw_line(cx - 3, cy, cx + 3, cy, graphics_rgb(80, 52, 6));
+    uint32_t bg   = focused ? graphics_rgb(15, 17, 25) : graphics_rgb(19, 21, 29);
+    uint32_t edge = focused ? graphics_rgb(72, 80, 106) : graphics_rgb(46, 50, 64);
+
+    /* tup govdesi: koyu, icine oyulmus hap */
+    fill_rounded_rect_alpha(tx, ty, tw, GUI_CTRL_H, GUI_CTRL_H / 2, bg, 255);
+    graphics_stroke_rounded_rect(tx, ty, tw, GUI_CTRL_H, GUI_CTRL_H / 2, 1, edge, 255);
+
+    /* dugmeler arasi ince ayiricilar (vurgulu dugmede gizlenir) */
+    for (int i = 1; i < GUI_CTRL_COUNT; i++) {
+        if (hover == i || hover == i + 1) continue;
+        graphics_fill_rect(tx + i * GUI_CTRL_SEG_W, cy - 4, 1, 9, graphics_rgb(46, 52, 70));
+    }
+
+    for (int i = 0; i < GUI_CTRL_COUNT; i++) {
+        int sx = tx + i * GUI_CTRL_SEG_W;
+        int cx = sx + GUI_CTRL_SEG_W / 2;
+        bool hv = (hover == i + 1);
+        uint32_t glyph = focused ? graphics_rgb(204, 210, 224) : graphics_rgb(108, 114, 132);
+
+        if (hv) {
+            uint32_t hc = (i == 2) ? graphics_rgb(232, 72, 72) : graphics_rgb(66, 78, 112);
+            fill_rounded_rect_alpha(sx + 2, ty + 2, GUI_CTRL_SEG_W - 4, GUI_CTRL_H - 4,
+                                    (GUI_CTRL_H - 4) / 2, hc, 255);
+            glyph = graphics_rgb(255, 255, 255);
+        }
+
+        if (i == 0) {                       /* simge durumuna kucult: alt cizgi */
+            graphics_fill_rect(cx - 4, cy + 2, 9, 2, glyph);
+        } else if (i == 1) {                /* buyut / geri al */
+            if (!maximized) {
+                graphics_draw_rect(cx - 4, cy - 4, 9, 9, glyph);
+                graphics_fill_rect(cx - 4, cy - 4, 9, 2, glyph);
             } else {
-                graphics_draw_rect(cx - 3, cy - 3, 6, 6, graphics_rgb(10, 66, 18));
+                graphics_draw_rect(cx - 4, cy - 2, 7, 7, glyph);
+                graphics_fill_rect(cx - 2, cy - 4, 7, 1, glyph);
+                graphics_fill_rect(cx + 4, cy - 4, 1, 6, glyph);
             }
+        } else {                            /* kapat: kalin X */
+            graphics_draw_line(cx - 3, cy - 3, cx + 3, cy + 3, glyph);
+            graphics_draw_line(cx - 2, cy - 3, cx + 4, cy + 3, glyph);
+            graphics_draw_line(cx + 3, cy - 3, cx - 3, cy + 3, glyph);
+            graphics_draw_line(cx + 4, cy - 3, cx - 2, cy + 3, glyph);
         }
     }
 }
@@ -2511,12 +2602,14 @@ static void draw_windows(int mouse_x, int mouse_y) {
             }
 
             if (show_chrome_details) {
-                draw_traffic_lights(cur_x, cur_y, mouse_x, mouse_y, focused);
+                draw_window_controls(cur_x, cur_y, cur_w, mouse_x, mouse_y, focused, extra->is_maximized);
 
-                if (cur_w > 140) {
+                if (cur_w > 170) {
                     int tw_est = ui_text_w_est(win->title, 13.0f);
                     int tx = cur_x + (cur_w - tw_est) / 2;
-                    if (tx < cur_x + 70) tx = cur_x + 70;
+                    int tube_left = ctrl_tube_x(cur_x, cur_w) - 12;
+                    if (tx + tw_est > tube_left) tx = tube_left - tw_est;   /* tupun altina girmesin */
+                    if (tx < cur_x + 16) tx = cur_x + 16;
                     ui_draw_text_bold(win->title, tx, cur_y + 6,
                         focused ? COLOR_TEXT_MAIN : graphics_rgb(130, 136, 152),
                         graphics_rgb(38, 43, 58), 13.0f);
@@ -2951,16 +3044,51 @@ static void build_desktop_ctx_menu(int mouse_x, int mouse_y) {
     ctx_menu_add_item("Yenile", ctx_action_refresh_desktop, true);
 }
 
+/* M5: imlec hareketini icerik-goreli koordinatlarla en ustteki pencereye
+ * iletir. Tik olayindan bagimsizdir; her konum/buton degisiminde cagrilir. */
+static void gui_dispatch_mouse_move(int mouse_x, int mouse_y, uint8_t buttons) {
+    for (int i = window_count - 1; i >= 0; i--) {
+        int win_id = z_order[i];
+        if (win_id < 0 || win_id >= GUI_MAX_WINDOWS) continue;
+        gui_window_t *win = &windows[win_id];
+        if (!win->open || g_win_extra[win_id].is_minimized) continue;
+        if (mouse_x < win->x || mouse_x >= win->x + win->w ||
+            mouse_y < win->y || mouse_y >= win->y + win->h) continue;
+        if (mouse_y < win->y + GUI_TITLEBAR_HEIGHT) return; /* baslik cubugu */
+
+        int rel_x = mouse_x - win->x - 1;
+        if (rel_x < 0) rel_x = 0;
+        int rel_y = mouse_y - (win->y + GUI_TITLEBAR_HEIGHT + 1);
+        if (g_mouse_move_callbacks[win_id] != NULL) {
+            g_mouse_move_callbacks[win_id](win_id, rel_x, rel_y, buttons);
+        }
+        return;
+    }
+}
+
 void gui_update(int mouse_x, int mouse_y, bool mouse_clicked) {
     frame_counter++;
+
+    /* M5: fare hareketi / buton degisimi -- erken return'lerden once. */
+    {
+        static int last_move_x = -1, last_move_y = -1, last_move_buttons = -1;
+        uint8_t move_buttons = (uint8_t)((mouse_clicked ? 0x01 : 0) |
+                                         (g_mouse_right_down ? 0x02 : 0));
+        if (mouse_x != last_move_x || mouse_y != last_move_y ||
+            (int)move_buttons != last_move_buttons) {
+            last_move_x = mouse_x;
+            last_move_y = mouse_y;
+            last_move_buttons = (int)move_buttons;
+            gui_dispatch_mouse_move(mouse_x, mouse_y, move_buttons);
+        }
+    }
 
     g_mouse_x = mouse_x;
     g_mouse_y = mouse_y;
     g_mouse_down = mouse_clicked;
 
     bool click_just_pressed = mouse_clicked && !last_mouse_down;
-    bool right_click_just_pressed = g_mouse_right_down && !last_mouse_right_down;
-    last_mouse_right_down = g_mouse_right_down; /* fonksiyonun HER cikis yolundan
+    bool right_click_just_pressed = g_mouse_right_down && !last_mouse_right_down;    last_mouse_right_down = g_mouse_right_down; /* fonksiyonun HER cikis yolundan
         once tek seferde guncelleniyor -- asagidaki cok sayida return noktasinin
         hicbirinde ayrica set etmeye gerek yok, tutarlilik garanti */
 
@@ -3237,7 +3365,14 @@ void gui_update(int mouse_x, int mouse_y, bool mouse_clicked) {
             gui_window_t *rw = &windows[win_id];
 
             if (g_win_extra[win_id].is_minimized) continue;
-            if (g_win_extra[win_id].is_maximized) continue; /* maximize'liyken resize yok */
+
+            /* KayaOS: ust pencere kenar tutamacini calmasin */
+            bool inside_rect = (mouse_x >= rw->x && mouse_x < rw->x + rw->w &&
+                                mouse_y >= rw->y && mouse_y < rw->y + rw->h);
+            if (g_win_extra[win_id].is_maximized) {   /* maximize'liyken resize yok */
+                if (inside_rect) break;
+                continue;
+            }
 
             bool near_left   = (mouse_x >= rw->x - GUI_RESIZE_MARGIN && mouse_x <= rw->x + GUI_RESIZE_MARGIN);
             bool near_right  = (mouse_x >= rw->x + rw->w - GUI_RESIZE_MARGIN && mouse_x <= rw->x + rw->w + GUI_RESIZE_MARGIN);
@@ -3263,6 +3398,8 @@ void gui_update(int mouse_x, int mouse_y, bool mouse_clicked) {
                 last_mouse_down = mouse_clicked;
                 return;
             }
+
+            if (inside_rect) break;   /* bu pencere imlecin altinda: altindakilere bakma */
         }
 
         for (int i = window_count - 1; i >= 0; i--) {
@@ -3277,25 +3414,13 @@ void gui_update(int mouse_x, int mouse_y, bool mouse_clicked) {
                 bring_to_front(i);
 
                 if (mouse_y < win->y + GUI_TITLEBAR_HEIGHT) {
-                    int cy = win->y + GUI_TITLEBAR_HEIGHT / 2;
-                    int close_cx = win->x + 14;
-                    int min_cx   = win->x + 14 + 18;
-                    int max_cx   = win->x + 14 + 36;
+                    int ctrl = window_ctrl_hit(win->x, win->y, win->w, mouse_x, mouse_y);
 
-                    int dx_close = mouse_x - close_cx;
-                    int dy_close = mouse_y - cy;
-
-                    int dx_min = mouse_x - min_cx;
-                    int dy_min = mouse_y - cy;
-
-                    int dx_max = mouse_x - max_cx;
-                    int dy_max = mouse_y - cy;
-
-                    if (dx_close * dx_close + dy_close * dy_close <= 49) {
+                    if (ctrl == 3) {
                         close_window(win_id);
-                    } else if (dx_min * dx_min + dy_min * dy_min <= 49) {
+                    } else if (ctrl == 1) {
                         g_win_extra[win_id].is_minimized = true;
-                    } else if (dx_max * dx_max + dy_max * dy_max <= 49) {
+                    } else if (ctrl == 2) {
                         toggle_maximize_window(win_id);
                     } else {
                         /* Maximize/snap durumundaki bir pencere de artik
@@ -3371,6 +3496,7 @@ int opa_window_create(const char *title, int custom_w, int custom_h, gui_draw_cb
     windows[idx].dragging = false;
     windows[idx].is_app = true;
     windows[idx].draw_cb = draw_cb;
+    windows[idx].user_data = NULL;
     windows[idx].resizing = false;
     windows[idx].resize_edge = GUI_RESIZE_NONE;
     set_title(&windows[idx], (title != 0) ? title : "OPA App");

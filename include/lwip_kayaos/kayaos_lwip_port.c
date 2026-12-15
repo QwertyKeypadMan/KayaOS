@@ -26,30 +26,16 @@ extern void kernel_panic(const char *reason);
 
 /* apic.c icinde tanimli, extern olarak burada da kullaniyoruz */
 extern uint32_t apic_ticks_per_ms;
+extern uint64_t g_system_ticks;
 
 /* =====================================================================
- * LAPIC TABANLI SERBEST CALISAN (FREE-RUNNING) MS SAYACI
- * (sys_now() icin -- ayri bir kesme/IRQ gerektirmez, periyodik modda
- *  sayacin kendisi donanimsal olarak surekli geri sayar/yeniden yuklenir,
- *  biz sadece CCR'yi okuyup gecen suреyi hesapliyoruz.)
+ * ZAMAN KAYNAGI: SCHEDULER TICK'LERI
+ * Daha once burada LAPIC timer'i maskeli serbest-calisan sayac olarak
+ * yeniden yapilandiriliyordu. Bu, scheduler'in 1 ms'lik periyodik
+ * kesmesini kalici olarak kapatiyor ve preemption'i durduruyordu.
+ * Artik sys_now(), scheduler_tick() tarafindan her 1 ms'de artirilan
+ * g_system_ticks degerini dogrudan kullaniyor.
  * ===================================================================== */
-#define LAPIC_BASE            0xFEE00000u
-#define LAPIC_LVT_TIMER       0x320
-#define LAPIC_TIMER_ICR       0x380
-#define LAPIC_TIMER_CCR       0x390
-#define LAPIC_TIMER_DIV       0x3E0
-#define LVT_TIMER_MASKED      0x10000u
-#define LVT_TIMER_PERIODIC    0x20000u
-#define DIVIDER_16            0x03u
-#define LWIP_TIMER_ICR_VALUE  0xFFFFFFFFu
-
-static inline void lp_write(uint32_t off, uint32_t val) {
-    *((volatile uint32_t *)(LAPIC_BASE + off)) = val;
-}
-static inline uint32_t lp_read(uint32_t off) {
-    return *((volatile uint32_t *)(LAPIC_BASE + off));
-}
-
 static bool g_lwip_timer_ready = false;
 
 static void kayaos_lwip_timer_init(void) {
@@ -58,17 +44,12 @@ static void kayaos_lwip_timer_init(void) {
         g_lwip_timer_ready = false;
         return;
     }
-    lp_write(LAPIC_TIMER_DIV, DIVIDER_16);
-    lp_write(LAPIC_LVT_TIMER, LVT_TIMER_PERIODIC | LVT_TIMER_MASKED);
-    lp_write(LAPIC_TIMER_ICR, LWIP_TIMER_ICR_VALUE);
     g_lwip_timer_ready = true;
 }
 
 u32_t sys_now(void) {
     if (!g_lwip_timer_ready) return 0;
-    uint32_t ccr = lp_read(LAPIC_TIMER_CCR);
-    uint32_t elapsed_ticks = LWIP_TIMER_ICR_VALUE - ccr;
-    return elapsed_ticks / apic_ticks_per_ms;
+    return (u32_t)g_system_ticks;
 }
 
 u32_t sys_jiffies(void) {

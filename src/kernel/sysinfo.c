@@ -107,12 +107,30 @@ void sysinfo_draw(gui_window_t *win, int cx, int cy, int cw, int ch) {
     line_y += 22;
 
     /* 3. Bytes Bilgisi (kterm mantığı) */
-    k_strlcpy(buf, "Bytes: ", sizeof(buf));
-    u32_to_str((uint32_t)ramfs_used_bytes(), num);
+   /* 3. Megabayt Bilgisi (Ondalıklı tam sayı matematiği) */
+    uint32_t used_bytes  = (uint32_t)ramfs_used_bytes();
+    uint32_t total_bytes = (uint32_t)ramfs_total_bytes();
+
+    uint32_t used_tenths  = (uint32_t)(((uint64_t)used_bytes * 10u) / 1048576u);
+    uint32_t total_tenths = (uint32_t)(((uint64_t)total_bytes * 10u) / 1048576u);
+
+    k_strlcpy(buf, "Memory: ", sizeof(buf));
+
+    u32_to_str(used_tenths / 10u, num);
     k_strlcat(buf, num, sizeof(buf));
+    k_strlcat(buf, ".", sizeof(buf));
+    u32_to_str(used_tenths % 10u, num);
+    k_strlcat(buf, num, sizeof(buf));
+
     k_strlcat(buf, "/", sizeof(buf));
-    u32_to_str((uint32_t)ramfs_total_bytes(), num);
+
+    u32_to_str(total_tenths / 10u, num);
     k_strlcat(buf, num, sizeof(buf));
+    k_strlcat(buf, ".", sizeof(buf));
+    u32_to_str(total_tenths % 10u, num);
+    k_strlcat(buf, num, sizeof(buf));
+
+    k_strlcat(buf, " MB", sizeof(buf));
 
     ui_draw_text(buf, text_x, line_y, COLOR_TEXT_MAIN, COLOR_WIN_BG, 12.0f);
 

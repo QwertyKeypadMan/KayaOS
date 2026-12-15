@@ -1,0 +1,169 @@
+
+[PAGING] init_paging basladi
+[PAGING] Identity map: 0x0 - 0x0A000000
+[PAGING] Framebuffer (multiboot) haritalandi: 0xFD000000
+[PAGING] LAPIC MMIO (0xFEE00000) haritalandi
+[PAGING] Paging aktif (CR0.PG=1)
+FLAGS : 0x00001A67
+TYPE : 0x00000001
+PITCH : 0x00001000
+BPP : 0x00000020
+GRAPHICS INIT
+FBADDRLOW : 0xFD000000
+FRAMEBUFFER : 0xFD000000
+MAGIC = 0x2BADB002
+MB_ADDR = 0x00010000[APIC] base=0xFEE00000 msr_lo=0xFEE00900
+[APIC] ticks_in_10ms=629608 ticks_per_ms=62960
+[SCHEDULER] Preemptive Scheduler baslatildi. PID 0 (Kernel_GUI)
+[SCHEDULER] Yeni Kernel Thread olusturuldu: bg_worker
+[NET] VirtIO-Net PCI cihazi bulundu (I/O port modu).
+[LWIP-IO] GONDER #00000001 len=0000002A sonuc=00000000 ethertype=00000806
+[lwIP] Baslatildi. IP: 10.0.2.15
+[NET] Ag yigini (lwIP) hazir.
+
+[fedi/GUI] gui_init basladi
+[FT] kayaos_ft_init(): OK
+[FT] asset_find("a.ttf"): BULUNDU, boyut=[HB] hb_version_string(): 14.4.040148 byte
+[FT] kayaos_ft_load_font_from_memory() handle: 0  (BASARILI)
+[FT] italik font (a_italic.ttf): yuklendi
+[FT] kalin font (a_bold.ttf): yuklendi
+[GFX] graphics_available(): TRUE
+1024x768
+[GUI] Dock hazir -- sabitlenmis uygulamalar ve acik pencereler gosterilecek.
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x00000002, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=2, baslik=KayaOS Pixel Canvas)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x00000014
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x00000028
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x0000003C
+[KWIN] Fare: x=200 y=200 buton=1 (win=1)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x00000050
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=2)
+[SCHEDULER] Surec sonlandi (PID: 2, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x00000064
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x00000003, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=3, baslik=KayaOS Pixel Canvas)
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=3)
+[SCHEDULER] Surec sonlandi (PID: 3, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x00000078
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x00000004, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=4, baslik=KayaOS Pixel Canvas)
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=4)
+[SCHEDULER] Surec sonlandi (PID: 4, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x0000008C
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x00000005, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=5, baslik=KayaOS Pixel Canvas)
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=5)
+[SCHEDULER] Surec sonlandi (PID: 5, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x000000A0
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x00000006, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=6, baslik=KayaOS Pixel Canvas)
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=6)
+[SCHEDULER] Surec sonlandi (PID: 6, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x000000B4
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x00000007, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=7, baslik=KayaOS Pixel Canvas)
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=7)
+[SCHEDULER] Surec sonlandi (PID: 7, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x000000C8
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x00000008, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=8, baslik=KayaOS Pixel Canvas)
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=8)
+[SCHEDULER] Surec sonlandi (PID: 8, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x000000DC
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x00000009, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=9, baslik=KayaOS Pixel Canvas)
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=9)
+[SCHEDULER] Surec sonlandi (PID: 9, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x000000F0
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x0000000A, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=10, baslik=KayaOS Pixel Canvas)
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=10)
+[SCHEDULER] Surec sonlandi (PID: 10, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x0000000B, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=11, baslik=KayaOS Pixel Canvas)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x00000104
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=11)
+[SCHEDULER] Surec sonlandi (PID: 11, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A09E000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kcanvas
+[KAPP] '/kcanvas.kapp' kuyruga alindi (PID 0x0000000C, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=12, baslik=KayaOS Pixel Canvas)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x00000118
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=12)
+[SCHEDULER] Surec sonlandi (PID: 12, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x0000012C
+[PAGING] Yeni adres alani olusturuldu: 0x02381000
+[KAPP] heap 0x0A00D000 - 0x0FEBF000 guard=0x0FEBF000
+[SCHEDULER] Yeni kullanici sureci (Ring3): kpanel
+[KAPP] '/kpanel.kapp' kuyruga alindi (PID 0x0000000D, giris 0x0A000000, segment 1).
+[KWIN] Pencere acildi (win=1, pid=13, baslik=KayaOS Sistem Paneli)
+[BG_WORKER] Preemptive Thread Arka Planda Calisiyor! Sayac: 0x00000140
+[KWIN] Tus: q (win=1)
+[KWIN] Pencere kapatildi (win=1, pid=13)
+[SCHEDULER] Surec sonlandi (PID: 13, kod: 0)
+[PAGING] Adres alani yok edildi
+[SCHEDULER] Zombie surec temizlendi (slot 2)

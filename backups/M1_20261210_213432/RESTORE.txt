@@ -1,0 +1,21 @@
+﻿KayaOS M1 backup
+Created: 20261210_213432
+
+Restore a file with:
+  Copy-Item 'backups\M1_20261210_213432\<path>' '<path>' -Force
+
+Files backed up:
+  src\kernel\process.c
+  src\kernel\elf_loader.c
+  src\kernel\kernel.c
+  src\kernel\gdt.c
+  include\kernel\process.h
+  include\kernel\gdt.h
+  Makefile
+  src\kernel\paging.c
+  src\kernel\ramfs.c
+  src\kernel\kterm.c
+  src\generated\assets.c
+  include\kernel\elf_loader.h
+  src\kernel\apic.c
+  include\lwip_kayaos\kayaos_lwip_port.c

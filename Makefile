@@ -200,7 +200,7 @@ $(HARFBUZZ_OBJECT): $(HARFBUZZ_SRC)
 OBJECTS := $(BOOT_OBJECTS) $(ASM_OBJECTS) $(C_OBJECTS)
 OBJECTS += $(HARFBUZZ_OBJECT)
 
-.PHONY: all iso run assets clean
+.PHONY: all iso run assets apps clean
 
 all: $(KERNEL)
 
@@ -230,6 +230,27 @@ run: $(ISO)
  
 
 assets:
+	python3 tools/embed_assets.py assets $(GENERATED_DIR)
+
+# Ring3 uygulamalarini derle, .kapp paketle ve varliklara gom.
+apps:
+	$(MAKE) -C src/kernel/apps/hello
+	$(MAKE) -C userspace/apps/kmon
+	$(MAKE) -C userspace/apps/kpanel
+	$(MAKE) -C userspace/apps/kcanvas
+	$(MAKE) -C userspace/apps/kchild
+	$(MAKE) -C userspace/apps/kruntime
+	$(MAKE) -C userspace/apps/kmem
+	$(MAKE) -C userspace/apps/kshm
+	$(MAKE) -C userspace/apps/kterm
+	python3 tools/mkkapp.py userspace/apps/kmon/bin/kmon.elf assets/kmon.kapp kmon
+	python3 tools/mkkapp.py userspace/apps/kpanel/bin/kpanel.elf assets/kpanel.kapp kpanel
+	python3 tools/mkkapp.py userspace/apps/kcanvas/bin/kcanvas.elf assets/kcanvas.kapp kcanvas
+	python3 tools/mkkapp.py userspace/apps/kchild/bin/kchild.elf assets/kchild.kapp kchild
+	python3 tools/mkkapp.py userspace/apps/kruntime/bin/kruntime.elf assets/kruntime.kapp kruntime
+	python3 tools/mkkapp.py userspace/apps/kmem/bin/kmem.elf assets/kmem.kapp kmem
+	python3 tools/mkkapp.py userspace/apps/kshm/bin/kshm.elf assets/kshm.kapp kshm
+	python3 tools/mkkapp.py userspace/apps/kterm/bin/kterm.elf assets/kterm.kapp kterm
 	python3 tools/embed_assets.py assets $(GENERATED_DIR)
 
 $(KERNEL): $(OBJECTS) linker.ld

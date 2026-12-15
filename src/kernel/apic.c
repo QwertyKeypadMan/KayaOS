@@ -2,6 +2,7 @@
 #include "kernel/io.h"
 
 /* LAPIC Register Offsetleri */
+#define LAPIC_TPR            0x080
 #define LAPIC_EOI            0x0B0
 #define LAPIC_SVR            0x0F0
 #define LAPIC_LVT_TIMER      0x320
@@ -23,14 +24,34 @@
 uint32_t apic_ticks_per_ms = 0;
 volatile uint32_t g_ticks_ms = 0;
 
+extern void kserial_write(const char *s);
+static void apic_log_uint(uint32_t v) {
+    char buf[11];
+    int i = 10; buf[10] = '\0';
+    if (v == 0) buf[--i] = '0';
+    while (v > 0 && i > 0) { buf[--i] = (char)('0' + (v % 10)); v /= 10; }
+    kserial_write(&buf[i]);
+}
+
+static void apic_log_hex(uint32_t v) {
+    static const char digits[] = "0123456789ABCDEF";
+    char buf[11] = "0x00000000";
+    for (int i = 0; i < 8; i++) { buf[9 - i] = digits[v & 0xF]; v >>= 4; }
+    kserial_write(buf);
+}
+
 /* apic.c dosyasının en üstüne ekle */
 
+/* Bazi firmware/GRUB durumlarinda LAPIC taban adresi 0xFEE00000'dan
+ * farkli olabilir. Baslangicta IA32_APIC_BASE MSR'inden ogreniyoruz. */
+static uint32_t g_lapic_base = 0xFEE00000u;
+
 static inline void lapic_write(uint32_t offset, uint32_t value) {
-    *((volatile uint32_t *)(0xFEE00000 + offset)) = value;
+    *((volatile uint32_t *)(g_lapic_base + offset)) = value;
 }
 
 static inline uint32_t lapic_read(uint32_t offset) {
-    return *((volatile uint32_t *)(0xFEE00000 + offset));
+    return *((volatile uint32_t *)(g_lapic_base + offset));
 }
 
 void lapic_eoi(void) {
@@ -57,7 +78,29 @@ void disable_legacy_pic(void) {
 }
 
 void lapic_init(void) {
-    /* Spurious Interrupt Vector Register (SVR): Bit 8 = 1 (APIC Yazılımsal Aktif) */
+    /* IA32_APIC_BASE MSR (0x1B): taban adresi ve global enable biti.
+     * APIC bazi platformlarda firmware tarafindan kapatilmis olabilir;
+     * bit 11'i set edip TPR'yi sifirliyoruz. */
+    uint32_t lo = 0, hi = 0;
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1Bu));
+    uint32_t base = lo & 0xFFFFF000u;
+    if (base != 0) g_lapic_base = base;
+
+    if (!(lo & (1u << 11))) {
+        lo |= (1u << 11);
+        __asm__ __volatile__("wrmsr" : : "a"(lo), "d"(hi), "c"(0x1Bu));
+    }
+
+    kserial_write("[APIC] base=");
+    apic_log_hex(g_lapic_base);
+    kserial_write(" msr_lo=");
+    apic_log_hex(lo);
+    kserial_write("\n");
+
+    /* Tum kesme onceliklerine izin ver (TPR=0). */
+    lapic_write(LAPIC_TPR, 0);
+
+    /* Spurious Interrupt Vector Register (SVR): Bit 8 = 1 (APIC Yazilimsal Aktif) */
     lapic_write(LAPIC_SVR, APIC_SW_ENABLE | 0xFF);
 }
 
@@ -95,7 +138,11 @@ static void pit_wait_10ms(void) {
 }
 
 void apic_delay_ms(uint32_t ms) {
-    /* APIC henüz kalibre edilmediyse veya devre dışıysa PIT ile yedek bekleme yapıyoruz[cite: 12] */
+    if (ms == 0) {
+        return;
+    }
+
+    /* APIC henuz kalibre edilmediyse veya devre disiysa PIT ile yedek bekleme yapiyoruz */
     if (apic_ticks_per_ms == 0) {
         for (uint32_t i = 0; i < ms / 10; i++) {
             pit_wait_10ms(); /*[cite: 12] */
@@ -103,17 +150,30 @@ void apic_delay_ms(uint32_t ms) {
         return;
     }
 
-    /* 1. Timer'ı kesme üretmeyecek (LVT_TIMER_MASKED) moda alıyoruz[cite: 12] */
-    lapic_write(LAPIC_LVT_TIMER, LVT_TIMER_MASKED); /*[cite: 12] */
-    lapic_write(LAPIC_TIMER_DIV, DIVIDER_16);       /*[cite: 12] */
+    /* Bu fonksiyon LAPIC timer'ini tek-atimlik sayac olarak kullanir.
+     * net_init/audio_init gibi acilis adimlarindan cagrildigi icin, periodic
+     * scheduler tick yapilandirmasini kalici olarak bozmamak adina mevcut
+     * LVT/ICR/DIV durumunu saklayip is bitince aynen geri yukluyoruz. */
+    uint32_t saved_lvt = lapic_read(LAPIC_LVT_TIMER);
+    uint32_t saved_icr = lapic_read(LAPIC_TIMER_ICR);
+    uint32_t saved_div = lapic_read(LAPIC_TIMER_DIV);
 
-    /* 2. Toplam milisaniye için gereken tick sayısını hesaba aktarıp sayacı başlatıyoruz[cite: 12] */
-    lapic_write(LAPIC_TIMER_ICR, ms * apic_ticks_per_ms); /*[cite: 12] */
+    /* 1. Timer'i kesme uretmeyecek (LVT_TIMER_MASKED) moda aliyoruz. */
+    lapic_write(LAPIC_LVT_TIMER, LVT_TIMER_MASKED);
+    lapic_write(LAPIC_TIMER_DIV, DIVIDER_16);
 
-    /* 3. Sayaç sıfırlanana kadar işlemciyi bekletiyoruz[cite: 12] */
-    while (lapic_read(LAPIC_TIMER_CCR) > 0) { /*[cite: 12] */
+    /* 2. Toplam milisaniye icin gereken tick sayisini yukleyip sayaci baslatiyoruz. */
+    lapic_write(LAPIC_TIMER_ICR, ms * apic_ticks_per_ms);
+
+    /* 3. Sayac sifirlanana kadar islemciyi bekletiyoruz. */
+    while (lapic_read(LAPIC_TIMER_CCR) > 0) {
         __asm__ __volatile__("pause");
     }
+
+    /* 4. Onceki timer yapilandirmasini geri yukle (periodic scheduler tick). */
+    lapic_write(LAPIC_TIMER_DIV, saved_div);
+    lapic_write(LAPIC_LVT_TIMER, saved_lvt);
+    lapic_write(LAPIC_TIMER_ICR, saved_icr);
 }
 
 /* APIC Timer'i kalibre edip baslatan Ana Fonksiyon */
@@ -148,6 +208,12 @@ void apic_timer_init(void) {
 
     /* 10 milisaniyedeki degeri 10'a bolerek 1 milisaniyelik gercek kalibrasyon degerimizi buluyoruz */
     apic_ticks_per_ms = ticks_in_10ms / 10;
+
+    kserial_write("[APIC] ticks_in_10ms=");
+    apic_log_uint(ticks_in_10ms);
+    kserial_write(" ticks_per_ms=");
+    apic_log_uint(apic_ticks_per_ms);
+    kserial_write("\n");
 
     /* 
      * HARIKA! Artik donanimimizin gercek hizini biliyoruz. 

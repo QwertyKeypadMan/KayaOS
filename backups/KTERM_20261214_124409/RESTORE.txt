@@ -1,0 +1,205 @@
+kterm.kapp -- Ring3 terminal denemesi (salt-okunur prototip)
+============================================================
+Tarih      : 2026-12-14
+Durum      : TAMAM (kterm kabul testi PASS; M3/M4/M5/M6/M7 regresyonlari PASS)
+ISO        : build/kayaos.iso (kterm denemesi derlemesi)
+Test kaniti: backups/KTERM_20261214_124409/logs/
+
+Kapsam karari (kullanici onayi):
+  - Salt-okunur prototip; YENI cekirdek syscall'i eklenmedi.
+  - Dock'taki Terminal dugmesine DOKUNULMADI.
+  - Uygulama, mevcut builtin terminalden "runapp /kterm.kapp" ile acilir.
+
+-----------------------------------------------------------------------------
+1. TAMAMLANAN OZELLIKLER (kaynak koddan dogrulanmis)
+-----------------------------------------------------------------------------
+1.1 userspace/apps/kterm uygulamasi
+    - Yeni dosyalar: Makefile, crt0.asm, app.ld, kterm.c
+    - Pencere: 620x420, koyu Catppuccin benzeri tema, 2 px aksan cubugu.
+    - FreeType yazi (kaya_win_text_ft), 128 satirlik scrollback, 16 px satir.
+    - Yanip sonen imlec (kaya_get_time, 500 ms).
+    - Klavye: basma olaylari (ev.pressed), \n/\r = calistir, \b = sil,
+      ESC = girdiyi temizle, 32..126 yazdirilabilir karakter.
+    - Pencere kapatma olayi ve "exit" komutu temiz cikis (kod 0).
+
+1.2 Desteklenen komutlar (mevcut libkaya API'leriyle)
+    - help, clear, version
+    - pwd, cd <dizin>  ("." ve ".." kullanici tarafinda cozulur)
+    - ls [dizin]       (kaya_readdir; d/f turu ve dosya boyutu)
+    - cat <dosya>      (kaya_open/read; 64 satirda keser)
+    - echo <metin>
+    - tree [dizin]     (readdir ile ozyineleme; derinlik 3, 48 girdi siniri)
+    - runapp <kapp> [arg...]  (kaya_spawn; cocuk surec beklenmez)
+    - exit
+
+1.3 Derleme ve gomme
+    - Makefile "apps" hedefine userspace/apps/kterm eklendi.
+    - tools/mkkapp.py ile assets/kterm.kapp uretiliyor
+      (18164 bayt, 1 segment, giris 0x0A000000).
+    - assets/kterm.kapp, ramfs'e /kterm.kapp ve
+      /Userspace/Apps/kterm.kapp olarak gomuluyor.
+
+1.4 Dosya acma yol hatasi duzeltmesi (on kosul)
+    - src/kernel/syscalls.c _open(): daha once yoldan yalnizca dosya adi
+      alinip kok dizinden araniyordu. Bu nedenle /Userspace/Data/motd gibi
+      yollar acilamiyordu (cat testi ilk kosuda rc=-1 verdi).
+    - ramfs_resolve zaten cok seviyeli yollari destekledigi icin _open artik
+      tam yolu kullaniyor. TCC icin ozel tccdefs.h davranisi korundu.
+    - Bu bir yeni syscall/ABI degisikligi degildir; yalnizca mevcut
+      KAYA_FS_OPEN yol cozumlemesini duzeltir.
+
+1.5 Teshis loglari (test edilebilirlik)
+    - [KTERM] start pid=<pid> win=<id>
+    - [KTERM] READY
+    - [KTERM] cwd=<yol>
+    - [KTERM] cmd=<komut> out=<eklenen satir> rc=<0/-1> total=<toplam>
+    - [KTERM] spawn path=<kapp> pid=<pid>
+    - [KTERM] exit
+
+-----------------------------------------------------------------------------
+2. KISMI / SINIRLI OZELLIKLER
+-----------------------------------------------------------------------------
+- Salt-okunur: touch, write, append, mkdir, rm, mem komutlari YOK.
+  (touch/write/append teknik olarak kaya_open + O_CREAT/O_APPEND ile
+  mumkun; bu kapsamda bilerek eklenmedi.)
+- run, runelf (cekirdek .op yorumlayicisi / ELF yukleyici) YOK.
+- beep, play, volume, stop, sndstat (AC97) YOK.
+- nettest (cekirdek socket API) YOK.
+- reboot, halt YOK; bunlar guvenlik nedeniyle cekirdek terminalinde kalir.
+- Cocuk surec ciktisi yakalanmiyor: .kapp uygulamalari pencere/seri log
+  kullaniyor; kaya_print_line hala cekirdek kterm gecmisine yaziyor.
+  Gercek boru/job-control/stdout yonlendirme yok.
+- Tab tamamlama, komut gecmisi (ok tuslari), ANSI/VT100, kopyala-yapistir,
+  Ctrl+C/Ctrl+D yok.
+- Girdi 72 karakter, scrollback 128 satir, tree derinlik 3 / 48 girdi,
+  cat 64 satir ile sinirli.
+- Pencere basina tek terminal; coklu sekme yok.
+- Dock entegrasyonu yapilmadi (kullanici karari: once dokunma).
+- ls ciktisi tek sutun; renkler tur bazli.
+
+-----------------------------------------------------------------------------
+3. PLANLANMIS (bu denemede YOK)
+-----------------------------------------------------------------------------
+- Dock'taki "builtin:terminal" referansini kterm.kapp'e yonlendirme
+  (ayri onayla; cekirdek kterm panic/console icin kalir).
+- FS_MKDIR / FS_REMOVE syscall'lari veya FS API genisletmesi.
+- .op calistirma ve runelf icin guvenli syscall tasarimi.
+- Ses/ag komutlari icin capability tabanli syscall'lar.
+- Cocuk surec stdout'unu terminale baglayan boru/ring-buffer mekanizmasi.
+- Komut gecmisi, tab tamamlama, ANSI renk destegi, job control.
+- Coklu sekme/bolunmus pencere.
+
+-----------------------------------------------------------------------------
+4. DEGISEN DOSYALAR (bu klasordeki yedek: degisiklik oncesi surumler)
+-----------------------------------------------------------------------------
+Makefile                     -> apps hedefi + mkkapp kterm satiri
+src/kernel/ramfs.c           -> /kterm.kapp ve /Userspace/Apps/kterm.kapp gomme
+src/kernel/syscalls.c        -> _open() tam yol duzeltmesi
+
+YENI DOSYALAR
+userspace/apps/kterm/Makefile
+userspace/apps/kterm/crt0.asm
+userspace/apps/kterm/app.ld
+userspace/apps/kterm/kterm.c
+
+URETILEN (derleme ciktilari)
+assets/kterm.kapp
+userspace/apps/kterm/bin/  (kterm.elf, kterm.o, crt0.o, libkaya.o)
+src/generated/assets.c     ("make apps" ile yeniden uretilir)
+
+NOT: Bu klasordeki Makefile, ramfs.c ve syscalls.c degisiklikten ONCEKI
+kopyalardir. Geri donus icin asagiya bakin.
+
+-----------------------------------------------------------------------------
+5. TEST SONUCLARI (final kterm ISO'su)
+-----------------------------------------------------------------------------
+kterm kabul testi (kterm_test.py):
+  kterm.kapp acilisi / start logu           OK
+  pencere aksani 618 px                     OK
+  help (13 satir)                           OK
+  pwd / cd /Userspace/Data / cwd logu       OK
+  ls (2 girdi: motd, test.op)               OK
+  cat motd (cwd'ye gore)                    OK
+  cat /System/Main/README.txt (mutlak yol)  OK
+  tree / (35 satir)                         OK
+  echo / version                            OK
+  bilinmeyen komut -> rc=-1                 OK
+  clear -> total=0                          OK
+  runapp /kpanel.kapp (spawn pid=3)         OK
+  kpanel ac/kapat                           OK
+  exit -> pencere kapandi, kod 0            OK
+  3x ac/kapat stres                         OK
+  acilis/kapanis                            : 5/5
+  kterm READY/exit                          : 4/4
+  kod 0 cikis                               : 5
+  PANIC / page fault                        : 0 / 0
+
+Regresyonlar (ayni ISO):
+  M3: 22/22 ac/kapat, 22 kod 0, PANIC/PF 0/0     -> PASS
+  M4: 12/12 ac/kapat, canvas desenleri/tik       -> PASS
+  M5: 8/8 ac/kapat, argv/heap/spawn/wait         -> PASS
+  M6: 9/9 ac/kapat, heap/mmap/munmap             -> PASS
+  M7: 6/6 ac/kapat, kshm demand/guard/shm        -> PASS
+      (M7_RUNS=1; tam M7 kosusu bu denemede tekrar edilmedi)
+
+Onemli log satirlari (logs/kterm_serial.log):
+  [KTERM] start pid=2 win=1
+  [KTERM] READY
+  [KTERM] cmd=help out=13 rc=0 total=16
+  [KTERM] cwd=/Userspace/Data
+  [KTERM] cmd=cd out=0 rc=0 total=19
+  [KTERM] cmd=ls out=2 rc=0 total=22
+  [KTERM] cmd=cat out=1 rc=0 total=24
+  [KTERM] cmd=tree out=35 rc=0 total=63
+  [KTERM] cmd=clear out=-71 rc=0 total=0
+  [KTERM] spawn path=/kpanel.kapp pid=3
+  [KTERM] cmd=exit out=0 rc=0 total=3
+  [KTERM] exit
+
+Bicim notu:
+  - userspace/libkaya/libkaya.c icindeki %x bicimlendirmesi 2026-12-13
+    21:28'de standart davranisa cevrilmis (bastaki sifirlar atilir, kucuk
+    harf). Bu, kterm denemesinden ONCE yapilmis bir degisikliktir.
+  - Arsivdeki M6/M7 test betikleri eski "0x0A005000" bicimini bekledigi
+    icin bu klasordeki m6/m7 regresyon kopyalarinda hex kontrolu
+    case-insensitive ve sifir-dolgu toleransli hale getirildi. Uygulamalarin
+    kendi ic testleri ([M6] PASS / [M7] PASS) degismeden gecti.
+
+Loglar ve betikler:
+  backups/KTERM_20261214_124409/logs/kterm_serial.log
+  backups/KTERM_20261214_124409/logs/kterm_qemu.log
+  backups/KTERM_20261214_124409/logs/kterm-1.ppm
+  backups/KTERM_20261214_124409/logs/kterm_test.py
+  backups/KTERM_20261214_124409/logs/m3_regression_test.py
+  backups/KTERM_20261214_124409/logs/m4_regression_test.py
+  backups/KTERM_20261214_124409/logs/m5_regression_test.py
+  backups/KTERM_20261214_124409/logs/m6_regression_test.py
+  backups/KTERM_20261214_124409/logs/m7_regression_test.py
+  backups/KTERM_20261214_124409/logs/m7_regression/  (M7 loglari)
+
+-----------------------------------------------------------------------------
+6. TAM GERI DONUS (kterm denemesi oncesi duruma)
+-----------------------------------------------------------------------------
+WSL Ubuntu icinde:
+
+  cd /mnt/c/Users/armutt/Downloads/OS-main/OS-main
+
+  # 1) Degisen uc dosyayi yedekten geri yukle
+  cp backups/KTERM_20261214_124409/Makefile Makefile
+  cp backups/KTERM_20261214_124409/ramfs.c src/kernel/ramfs.c
+  cp backups/KTERM_20261214_124409/syscalls.c src/kernel/syscalls.c
+
+  # 2) kterm uygulamasini ve uretilen .kapp'i kaldir
+  rm -rf userspace/apps/kterm
+  rm -f assets/kterm.kapp
+
+  # 3) Yeniden derle
+  make apps && make all && make iso
+
+Notlar:
+- src/generated/assets.c yedekte yoktur; "make apps" yeniden uretir.
+- _open tam yol duzeltmesi geri alinirsa kterm.kapp'te cat/ls gibi
+  komutlar alt dizinlerde calismaz (ls FS_LIST kullandigi icin calisir,
+  cat KAYA_FS_OPEN kullandigi icin calismaz).
+- Dock'a dokunulmadigi icin gui.c degisikligi yoktur.
+- Depo git deposu degildir; tek geri donus yolu backups/ agacidir.

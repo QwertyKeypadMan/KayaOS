@@ -1,0 +1,253 @@
+M7 -- demand paging + guard page + paylasimli bellek
+====================================================
+Tarih      : 2026-12-13 / 2026-12-14
+Durum      : TAMAM (M7 kabul testi PASS; M3/M4/M5/M6 regresyonlari PASS)
+ISO        : build/kayaos.iso (M7 derlemesi, 2026-12-13 21:03)
+Test kaniti: backups/M7_20261213_203912/logs/
+
+-----------------------------------------------------------------------------
+1. TAMAMLANAN OZELLIKLER (kaynak koddan dogrulanmis)
+-----------------------------------------------------------------------------
+1.1 brk ve anonim mmap sayfalari artik TALEP UZERINE (demand) haritalanir
+    - SYS_ACT_BRK (106): buyutme yalnizca process_t.heap_brk degerini
+      gunceller; sayfa/frame ayrilmaz. Kucultme, serbest kalan sayfalari
+      unmap eder (frame_alloc edilmemis olanlar zaten yoktur).
+    - SYS_ACT_MMAP (107): yalnizca VMA kaydi olusturur (m6_vma_insert);
+      sayfa haritalamaz, k_memset yapmaz.
+    - Ilk erisimde #PF (IDT 14) devreye girer:
+        src/kernel/isr_pagefault.asm  -> error_code + CR2 + CS ile
+        paging_page_fault_dispatch(error_code, cr2, cs) cagirir.
+    - Dagitici sirasi (src/kernel/paging.c):
+        1) guard page            -> surec oldur (-11)
+        2) kullanici alani disi  -> ring3 ise surec oldur (-11), ring0 panic
+        3) present=1 (koruma)    -> surec oldur (-11)
+        4) heap [heap_start,heap_brk) -> demand_map_page
+        5) yigin [BOTTOM,TOP)        -> demand_map_page
+        6) anonim VMA                -> demand_map_page
+        7) diger kullanici adresi    -> surec oldur (-11)
+    - demand_map_page: paging_map_user_page + sayfa sifirlama. Sayfa
+      sifirlama interrupt baglaminda SSE/XMM bozmasin diye "cld; rep stosl"
+      kullanir (k_memset SSE kullanir). Basarili her talep
+      demand_pages ve demand_faults sayaclarini artirir; frame_alloc
+      basarisizsa surec -12 ile sonlandirilir (kernel panic yok).
+
+1.2 Guard page (yigin/heap arasi koruma)
+    - include/kernel/process.h tek kaynak:
+        USER_STACK_TOP_ADDR    = 0x0FF00000
+        USER_STACK_SIZE        = 256 KB
+        USER_STACK_BOTTOM_ADDR = 0x0FEC0000
+        USER_STACK_GUARD_ADDR  = 0x0FEBF000 (BOTTOM - 4 KB)
+    - kapp_loader.c ve elf_loader.c: heap_limit = USER_STACK_GUARD_ADDR.
+      Log: "[KAPP] heap 0x0A005000 - 0x0FEBF000 guard=0x0FEBF000"
+    - Guard sayfasina okuma/yazma/calistirma erisimi sureci -11 ile
+      sonlandirir; cekirdek panic etmez, diger surecler yasamaya devam eder.
+
+1.3 Ring3'un cekirdek alanina erisimi artik panic degil
+    - Daha once 0xF0000000 ve uzeri bir adrese ring3 erisimi
+      "CEKIRDEK hatasi" panic yoluna giriyordu.
+    - M7: from_user (CS.RPL==3) ve gecerli kullanici sureci varsa
+      surec -11 ile oldurulur; gercek ring0 hatasi panic olmaya devam eder.
+
+1.4 Adlandirilmis paylasimli bellek (shm)
+    - Yeni dosyalar: include/kernel/shm.h, src/kernel/shm.c.
+    - Sinirlar: 16 nesne, nesne basina 512 sayfa (2 MB), 31 karakter isim,
+      surec basina 8 farkli shm referansi (MAX_PROCESS_SHM = 8).
+    - shm_create: sayfalari frame_alloc ile ayirir ve paging_zero_frame ile
+      sifirlar; basarisizlikta ayrilanlari iade eder. id (>0) doner.
+    - shm_open: isimle id bulur. shm_destroy: yalnizca refcount == 0 iken
+      frame'leri iade eder.
+    - shm_map: mmap ile ayni bosluk algoritmasiyla (azalan adres) VMA
+      olusturur; her sayfayi PAGE_SHARED yazilim biti (bit 9) ile haritalar.
+    - shm_unmap: yalnizca tam VMA eslesmesiyle (addr + hizali size)
+      kaldirir; paylasimli frame'leri serbest birakmaz.
+    - paging_unmap_user_page ve paging_destroy_address_space PAGE_SHARED
+      isaretli frame'leri serbest birakmaz (sahiplik shm nesnesinde).
+    - process_reap_zombies -> shm_release_process(p): surec basina
+      referanslari ve nesne refcount'unu birakir; nesne destroy edilene
+      kadar yasar.
+    - paging_zero_frame, ortak scratch VA (0xF0000000, PDE 960) uzerinden
+      calisir. PDE 960 tum kullanici adres alanlarina paylasildigi icin
+      her surecte erisilebilir; PTE supervisor-only'dir.
+
+1.5 Sistem cagrilari ve libkaya API'si
+    - SYS_ACT_SHM_CREATE   = 110
+    - SYS_ACT_SHM_OPEN     = 111
+    - SYS_ACT_SHM_MAP      = 112
+    - SYS_ACT_SHM_UNMAP    = 113
+    - SYS_ACT_SHM_DESTROY  = 114
+    - SYS_ACT_VM_STATS     = 115
+    - kaya_shm_create(const char*, size_t) -> id (>0) / negatif hata
+    - kaya_shm_open(const char*) -> id
+    - kaya_shm_map(int) -> void* (NULL = hata)
+    - kaya_shm_unmap(void*, size_t)
+    - kaya_shm_destroy(int)
+    - kaya_vm_stats(kaya_vm_stats_t*):
+        user_pages, demand_faults, demand_pages, vma_count, mmap_bytes,
+        shm_objects, shm_mappings
+    - KAYA_USER_STACK_TOP/BOTTOM/GUARD sabitleri eklendi.
+    - Mevcut kaya_mmap/kaya_brk/kaya_munmap/kaya_mem_info ABI'si korundu;
+      kaya_mem_info_t degismedi.
+
+1.6 kshm uygulamasi (M7 dogrulama)
+    - userspace/apps/kshm/{Makefile,crt0.asm,app.ld,kshm.c}
+    - Testler: brk demand, mmap demand, yerel shm, surecler arasi shm,
+      guard page kill, gecersiz erisim kill; pencere + seri log.
+    - assets/kshm.kapp uretilir; ramfs'e /kshm.kapp ve
+      /Userspace/Apps/kshm.kapp olarak gomulur.
+
+1.7 Duzeltmeler
+    - #PF icin GCC interrupt attribute yerine ozel assembly stub kullanildi;
+      IDT'deki DEFINE_ISR_ERR(14) kaldirildi (src/kernel/idt.c).
+    - "[M7] ... err=0x0x..." cift "0x" bicim hatasi giderildi.
+    - Kullanici kaynakli sayfa hatalarinda log kaliplari "PANIC", "Page
+      Fault", "CR2" icermez; regresyon testlerinin yanlis pozitif
+      uretmemesi saglandi.
+
+-----------------------------------------------------------------------------
+2. KISMI / SINIRLI OZELLIKLER
+-----------------------------------------------------------------------------
+- Kullanici yigini yukleyicide HALA eager haritalanir (256 KB). Demand
+  yolu yalnizca yigin araligina dusen beklenmeyen bir #PF icin yedektir.
+- shm sayfalari nesne olusturulurken TEK SEFERDE ayrilir ve sifirlanir;
+  shm icin demand paging yoktur.
+- shm_destroy yalnizca refcount == 0 iken calisir. Zorla kaldirma,
+  "son referans birakilinca otomatik yok etme" veya sahiplik/izin modeli
+  yoktur; isim alani global ve herkese aciktir.
+- shm haritalari her zaman okuma/yazma; salt-okunur paylasim, mprotect,
+  mremap ve kismi unmap yoktur.
+- VMA sayisi surec basina 16, mmap araligi 0x10000000-0x70000000, tek
+  cagrida en fazla 256 MB. Adresler azalan sirada ilk-uygun ile bulunur.
+- brk kucultme sayfalari unmap eder; ancak "demand" sayaci geri saymaz
+  (kumulatif sayac). user_pages dogru iner.
+- demand_pages yalnizca #PF ile haritalanan sayfalari sayar; shm ve yigin
+  sayfalari user_pages icinde yer alir, demand_pages'e eklenmez.
+- fork/COW yok; dosya destekli mmap yok; swap/overcommit yok.
+- Fiziksel frame bitmap'i 512 MB'a kadar izler; identity-map 160 MB.
+  Test QEMU -m 2048 ile kosuldu.
+- process_t buyudu (demand/shrm alanlari + 8 referans). .kapp dosya formati
+  degismedi; uygulamalar yeni basliklarla yeniden derlendi.
+
+-----------------------------------------------------------------------------
+3. PLANLANMIS (M7 kapsaminda YOK)
+-----------------------------------------------------------------------------
+- Lazy stack (yigin sayfalarinin da talep uzerine haritalanmasi).
+- shm icin demand/COW, otomatik yok etme, izin/ownership, POSIX semantigi.
+- mprotect, mremap, kismi munmap, dosya destekli mmap, MAP_SHARED dosya.
+- fork, COW, swap, overcommit, sayfa geri kazanimi (reclaim).
+- AHCI/disk entegrasyonu (proje karari: RAMFS modeli korunuyor).
+
+-----------------------------------------------------------------------------
+4. DEGISEN DOSYALAR (M7 oncesi yedek: bu klasorun kok agaci)
+-----------------------------------------------------------------------------
+Makefile
+include/kernel/process.h
+include/kernel/paging.h
+include/kaya/libkaya.h
+src/kernel/process.c
+src/kernel/paging.c
+src/kernel/kapp_loader.c
+src/kernel/elf_loader.c
+src/kernel/syscalls.c
+src/kernel/ramfs.c
+src/kernel/idt.c
+userspace/libkaya/libkaya.c
+
+YENI DOSYALAR
+include/kernel/shm.h
+src/kernel/shm.c
+src/kernel/isr_pagefault.asm
+userspace/apps/kshm/Makefile
+userspace/apps/kshm/crt0.asm
+userspace/apps/kshm/app.ld
+userspace/apps/kshm/kshm.c
+
+URETILEN (derleme ciktilari)
+assets/kshm.kapp
+src/generated/assets.c  ("make apps" ile yeniden uretilir)
+
+NOT: Bu yedekte degismeyen ancak #PF/IDT ile iliskili oldugu icin
+src/kernel/isr_syscall.asm ve src/kernel/isr_timer.asm de bulunur;
+M7'de degistirilmediler.
+
+-----------------------------------------------------------------------------
+5. TEST SONUCLARI (final M7 ISO'su)
+-----------------------------------------------------------------------------
+M7 kabul testi (m7_test.py, backups/M7_20261213_203912/logs/):
+  kshm acilisi + testler                 OK
+  heap limit == guard (0x0FEBF000)       OK
+  brk demand pages=64 faults=64          OK
+  mmap demand pages=64 faults=64         OK
+  shm local (create/map/yaz/oku/unmap)   OK
+  cocuk shm dogrulama (verify=ok)        OK
+  shm cross-process (marker 0x5A)        OK
+  guard page fault @ 0x0FEBF000          OK
+  guard kill -11                         OK
+  gecersiz erisim @ 0x30000000           OK
+  gecersiz erisim kill -11               OK
+  q ile kapanis (kod 0)                  OK
+  5x tam M7 kosusu (stres)               OK
+  kpanel/kcanvas/kmem/kruntime           OK
+  acilis/kapanis                         : 10/10
+  kod 0 cikis                            : 16
+  kod -11 kill (guard + gecersiz)        : 12
+  PANIC / page fault / OOM               : 0 / 0 / 0
+  sonuc                                  : M7 TEST: PASS
+
+Final ISO regresyonlari:
+  M3: 22/22 ac/kapat, 22 kod 0, PANIC/PF 0/0  -> PASS
+  M4: 12/12 ac/kapat, canvas desenleri/tik    -> PASS
+  M5: 8/8 ac/kapat, argv/heap/spawn/wait      -> PASS
+  M6: 9/9 ac/kapat, heap/mmap/munmap          -> PASS
+
+Onemli log satirlari (logs/m7_serial.log):
+  [KAPP] heap 0x0A005000 - 0x0FEBF000 guard=0x0FEBF000
+  [M7] start pid=2
+  [M7] brk demand pages=64 faults=64
+  [M7] mmap demand pages=64 faults=64
+  [M7] shm local OK id=1
+  [M7-CHILD] shm id=2 addr=0x6FFE0000 verify=ok
+  [M7] child shm code=0 marker=0x0000005A
+  [M7] guard page ihlali @ 0x0FEBF000 -- surec sonlandirildi (kod -11)
+  [M7] gecersiz kullanici erisimi @ 0x30000000 err=0x00000006 -- surec sonlandirildi (kod -11)
+  [M7] PASS
+
+Loglar ve betikler:
+  backups/M7_20261213_203912/logs/m7_serial.log
+  backups/M7_20261213_203912/logs/m7_qemu.log
+  backups/M7_20261213_203912/logs/m7-1.ppm
+  backups/M7_20261213_203912/logs/m7_test.py
+  backups/M7_20261213_203912/logs/m7_smoke.py
+  backups/M7_20261213_203912/logs/m3_regression_test.py
+  backups/M7_20261213_203912/logs/m4_regression_test.py
+  backups/M7_20261213_203912/logs/m5_regression_test.py
+  backups/M7_20261213_203912/logs/m6_regression_test.py
+
+-----------------------------------------------------------------------------
+6. TAM GERI DONUS (M7 oncesi duruma)
+-----------------------------------------------------------------------------
+WSL Ubuntu icinde:
+
+  cd /mnt/c/Users/armutt/Downloads/OS-main/OS-main
+
+  # 1) Degisen dosyalari yedekten geri yukle
+  cp backups/M7_20261213_203912/Makefile Makefile
+  cp -a backups/M7_20261213_203912/include/. include/
+  cp -a backups/M7_20261213_203912/src/. src/
+  cp -a backups/M7_20261213_203912/userspace/. userspace/
+
+  # 2) M7 ile eklenen dosyalari kaldir
+  rm -rf userspace/apps/kshm
+  rm -f assets/kshm.kapp src/kernel/isr_pagefault.asm
+
+  # 3) Yeniden derle
+  make apps && make all && make iso
+
+Notlar:
+- src/generated/assets.c yedek agacinda yoktur; "make apps" onu yeniden
+  uretir.
+- idt.c #PF girisini, paging.c ise dispatcher/scratch/shared mantigini
+  birlikte degistirdi; kismi geri donus yapmayin, dosya grubunu birlikte
+  geri yukleyin.
+- process.h/process.c'de yeni alanlar var; eski nesne dosyalariyla
+  karistirmayin, temiz derleme yapin.
+- Depo git deposu degildir; tek geri donus yolu backups/ agacidir.

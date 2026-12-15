@@ -1,0 +1,37 @@
+--- Faz 1: kshm acilisi + M7 testleri ---
+  kshm basladi                         OK
+  testler bitti                        OK
+  pencere aksani: (263, 263, 538)
+  heap limit == guard                  OK
+  brk demand paging                    OK
+  mmap demand paging                   OK
+  shm local                            OK
+  cocuk shm dogrulama                  OK
+  shm cross-process                    OK
+  shm paylasim                         OK
+  guard page fault                     OK
+  guard kill -11                       OK
+  gecersiz erisim fault                OK
+  gecersiz erisim kill -11             OK
+  M7 PASS                              OK
+  pencere aksani (538px)               OK
+--- Faz 2: q ile kapanis ---
+  q kapatma                            OK
+  kod 0                                OK
+--- Faz 3: 1 kez ac/kapat (tam M7 kosusu) ---
+  stress 1/1                           OK
+--- Faz 4: kpanel/kcanvas/kmem/kruntime regresyonu ---
+  /kpanel.kapp                         OK
+  /kcanvas.kapp                        OK
+  /kmem.kapp                           OK
+  /kruntime.kapp                       OK
+
+--- SONUC ---
+acilis/kapanis     : 6/6 (beklenen 6)
+kod 0 cikis        : 8
+kod -11 kill       : 4 (guard + gecersiz erisim)
+PANIC / page fault : 0 / 0
+frame/OOM hatasi   : 0
+dump1              : 2359312 bayt
+
+M7 TEST: PASS

@@ -79,6 +79,11 @@ extern void gui_notify(const char *text);
 static jmp_buf s_fatal_jb;
 static volatile bool s_fatal_armed = false;
 static char s_fatal_msg[512] = "";
+static uint32_t s_doom_last_tick_ms = 0;
+static bool s_doom_tick_started = false;
+
+/* Doom tic araligi (35 tic/sn ~ 28,57 ms). */
+#define DOOM_TIC_INTERVAL_MS 28u
 
 /* i_system.c'deki I_Error buradan gecer. Kanca kuruluysa (Create/Tick icindeyiz)
  * setjmp noktasina doneriz -- eskiden exit() -> _exit() -> cli;hlt ile OS donuyordu. */
@@ -184,14 +189,24 @@ void doom_draw_cb(gui_window_t *win, int cx, int cy, int cw, int ch) {
         if (!logged_first) { logged_first = true; kserial_write("[DOOM] ilk doomgeneric_Tick\n"); }
     }
 
-    s_fatal_armed = true;
-    if (setjmp(s_fatal_jb) == 0) {
-        doomgeneric_Tick();
-        s_fatal_armed = false;
-        ac97_stream_pump();
-    } else {
-        gui_notify("Doom calisirken hata verdi");
-        return;
+    /* Her GUI karesinde doomgeneric_Tick() cagirmak yerine tic zamanini bekle.
+     * Tick icindeki TryRunTics bir sonraki tic'i beklerken DG_SleepMs ile ana
+     * donguyu bloke ediyordu; bu yuzden fare/klavye ancak ~35 Hz isleniyor,
+     * PS/2 fare kuyrugu birikiyordu. Tic gelmeden sadece son kareyi kopyala. */
+    uint32_t now_ms = kclock_ms();
+    if (!s_doom_tick_started ||
+        (uint32_t)(now_ms - s_doom_last_tick_ms) >= DOOM_TIC_INTERVAL_MS) {
+        s_fatal_armed = true;
+        if (setjmp(s_fatal_jb) == 0) {
+            doomgeneric_Tick();
+            s_fatal_armed = false;
+            s_doom_last_tick_ms = now_ms;
+            s_doom_tick_started = true;
+            ac97_stream_pump();
+        } else {
+            gui_notify("Doom calisirken hata verdi");
+            return;
+        }
     }
 
     uint32_t *bb = graphics_get_backbuffer();
@@ -377,6 +392,7 @@ void doom_open(void) {
 
     g_doom.win_id = win;
     g_doom.active = true;
+    s_doom_tick_started = false;
 
     gui_set_close_callback(win, doom_on_close);
     keyboard_set_raw_hook(doom_raw_key);

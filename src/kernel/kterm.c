@@ -14,9 +14,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define TERM_ROWS 12
 #define TERM_COLS 50
 #define INPUT_MAX 128
+#define TERM_SCROLLBACK 256
+#define TERM_CMD_HISTORY 32
 
 /* Renkli Satır Yapısı */
 typedef struct {
@@ -26,25 +27,79 @@ typedef struct {
 
 typedef struct {
     int win_id;
-    kterm_line_t lines[TERM_ROWS];
+    kterm_line_t lines[TERM_SCROLLBACK];
+    int line_count;          /* gecmis tamponundaki satir sayisi */
+    int scroll_offset;       /* 0 = en yeni; >0 = yukari kaydirilmis */
     char input_buf[INPUT_MAX];
     int input_len;
     int current_dir_node;
     char cwd_path[128];
     uint32_t blink_timer; /* İmleç yanıp sönme zamanlayıcısı */
+    /* Komut gecmisi (yukari/asagi ok tuslari) */
+    char cmd_history[TERM_CMD_HISTORY][INPUT_MAX];
+    int cmd_history_count;
+    int cmd_history_pos;     /* count = yeni komut yaziliyor */
+    char cmd_draft[INPUT_MAX];
 } kterm_state_t;
 
 static kterm_state_t g_term;
 static bool g_term_active = false;
 static int g_run_depth = 0; /* .op betik çalıştırma derinlik sınırı için */
 
-/* Satır Ekleme (Renk Destekli) */
+/* Satır Ekleme (Renk Destekli, scrollback tamponlu) */
 static void kterm_append_line(const char *text, uint32_t color) {
-    for (int i = 0; i < TERM_ROWS - 1; i++) {
-        g_term.lines[i] = g_term.lines[i + 1];
+    if (text == NULL || text[0] == '\0') return;
+
+    if (g_term.line_count >= TERM_SCROLLBACK) {
+        for (int i = 0; i < TERM_SCROLLBACK - 1; i++) {
+            g_term.lines[i] = g_term.lines[i + 1];
+        }
+        g_term.line_count = TERM_SCROLLBACK - 1;
     }
-    k_strlcpy(g_term.lines[TERM_ROWS - 1].text, text, TERM_COLS);
-    g_term.lines[TERM_ROWS - 1].color = color;
+    kterm_line_t *dst = &g_term.lines[g_term.line_count++];
+    k_strlcpy(dst->text, text, TERM_COLS);
+    dst->color = color;
+
+    /* Kullanici yukari kaydirmissa ayni bolgeyi koru. */
+    if (g_term.scroll_offset > 0) g_term.scroll_offset++;
+}
+
+/* Pencere yuksekligine gore gorunur gecmis satiri sayisi (prompt haric). */
+static int kterm_visible_rows(int content_h) {
+    int margin_y = 10;
+    int line_height = 14;
+    int available = content_h - margin_y * 2 - line_height;
+    int rows = available / line_height;
+    if (rows < 1) rows = 1;
+    return rows;
+}
+
+static void kterm_set_scroll(int win_id, int delta) {
+    int cw = 0, ch = 250;
+    gui_window_content_size(win_id, &cw, &ch);
+    int rows = kterm_visible_rows(ch);
+    int max_scroll = g_term.line_count - rows;
+    if (max_scroll < 0) max_scroll = 0;
+    g_term.scroll_offset += delta;
+    if (g_term.scroll_offset > max_scroll) g_term.scroll_offset = max_scroll;
+    if (g_term.scroll_offset < 0) g_term.scroll_offset = 0;
+}
+
+static void kterm_history_add(const char *cmd) {
+    if (cmd == NULL || cmd[0] == '\0') return;
+    if (g_term.cmd_history_count > 0 &&
+        k_streq(g_term.cmd_history[g_term.cmd_history_count - 1], cmd)) {
+        g_term.cmd_history_pos = g_term.cmd_history_count;
+        return;
+    }
+    if (g_term.cmd_history_count >= TERM_CMD_HISTORY) {
+        for (int i = 0; i < TERM_CMD_HISTORY - 1; i++) {
+            k_strlcpy(g_term.cmd_history[i], g_term.cmd_history[i + 1], INPUT_MAX);
+        }
+        g_term.cmd_history_count = TERM_CMD_HISTORY - 1;
+    }
+    k_strlcpy(g_term.cmd_history[g_term.cmd_history_count++], cmd, INPUT_MAX);
+    g_term.cmd_history_pos = g_term.cmd_history_count;
 }
 
 /* Ring3 uygulamalarinin (CON_ACT_PRINT_LINE) terminale satir eklemesi icin
@@ -189,9 +244,8 @@ static void kterm_dispatch_cmd(const char *input_str) {
         kterm_append_line("echo, rm, tree, mem, beep [f] [ms], play <dosya.wav>", graphics_rgb(166, 227, 161));
         kterm_append_line("volume <0-100>, sndstat, stop, nettest <ip> <p>, reboot, halt, exit", col_info);
     } else if (k_streq(cmd, "clear")) {
-        for (int r = 0; r < TERM_ROWS; r++) {
-            g_term.lines[r].text[0] = '\0';
-        }
+        g_term.line_count = 0;
+        g_term.scroll_offset = 0;
     } else if (k_streq(cmd, "version")) {
         kterm_append_line(KAYAOS_NAME " " KAYAOS_VERSION " (" KAYAOS_ARCH ")", col_info);
     } else if (k_streq(cmd, "pwd")) {
@@ -692,6 +746,8 @@ static void kterm_dispatch_cmd(const char *input_str) {
 static void kterm_execute_command(void) {
     if (g_term.input_len == 0) return;
 
+    g_term.scroll_offset = 0;
+
     /* Ekrana geçmiş satır olarak kullanıcı girdisini ekle ([dizin] > komut) */
     char prompt_line[TERM_COLS];
     k_strlcpy(prompt_line, "[", sizeof(prompt_line));
@@ -700,24 +756,101 @@ static void kterm_execute_command(void) {
     k_strlcat(prompt_line, g_term.input_buf, sizeof(prompt_line));
 
     kterm_append_line(prompt_line, graphics_rgb(202, 211, 245));
+    kterm_history_add(g_term.input_buf);
 
     /* Komut İşleme */
     kterm_dispatch_cmd(g_term.input_buf);
 
     g_term.input_len = 0;
     g_term.input_buf[0] = '\0';
+    g_term.cmd_history_pos = g_term.cmd_history_count;
+    g_term.cmd_draft[0] = '\0';
+}
+
+static void kterm_on_wheel(int win_id, int x, int y, int delta) {
+    (void)x; (void)y;
+    if (!g_term_active || win_id != g_term.win_id || delta == 0) return;
+    kterm_set_scroll(win_id, delta * 3);
+}
+
+static void kterm_on_mouse(int win_id, int x, int y, uint8_t buttons) {
+    if (!g_term_active || win_id != g_term.win_id || !(buttons & 0x01)) return;
+
+    int cw = 0, ch = 250;
+    if (gui_window_content_size(win_id, &cw, &ch) != 0) return;
+
+    int rows = kterm_visible_rows(ch);
+    int total = g_term.line_count;
+    int max_scroll = total - rows;
+    if (max_scroll <= 0) return;
+
+    int track_x = cw - 12;
+    int track_y = 10;
+    int track_h = ch - 20;
+    if (track_h < 20) track_h = 20;
+
+    /* Yalnizca sagdaki kaydirma cubugu uzerindeki tiklama */
+    if (x < track_x - 4 || x > track_x + 8) return;
+    if (y < track_y || y >= track_y + track_h) return;
+
+    int denom = track_h - 1;
+    if (denom < 1) denom = 1;
+    int rel = ((y - track_y) * max_scroll) / denom;
+    int new_offset = max_scroll - rel;
+    if (new_offset < 0) new_offset = 0;
+    if (new_offset > max_scroll) new_offset = max_scroll;
+    g_term.scroll_offset = new_offset;
 }
 
 static void kterm_on_key(int win_id, char ch, uint8_t scancode) {
-    (void)win_id;
-    (void)scancode;
-
     /* Tuşa basıldığı an imleci görünür yap ve blink zamanlayıcısını sıfırla */
     g_term.blink_timer = kclock_ms();
 
+    /* YUKARI OK: onceki komutlari getir */
+    if (scancode == 0x48) {
+        if (g_term.cmd_history_pos > 0) {
+            if (g_term.cmd_history_pos >= g_term.cmd_history_count) {
+                k_strlcpy(g_term.cmd_draft, g_term.input_buf, INPUT_MAX);
+            }
+            g_term.cmd_history_pos--;
+            k_strlcpy(g_term.input_buf, g_term.cmd_history[g_term.cmd_history_pos], INPUT_MAX);
+            g_term.input_len = (int)k_strlen(g_term.input_buf);
+        }
+        return;
+    }
+    /* ASAGI OK: daha yeni komuta / yazilan taslaga don */
+    if (scancode == 0x50) {
+        if (g_term.cmd_history_pos < g_term.cmd_history_count) {
+            g_term.cmd_history_pos++;
+            if (g_term.cmd_history_pos >= g_term.cmd_history_count) {
+                k_strlcpy(g_term.input_buf, g_term.cmd_draft, INPUT_MAX);
+            } else {
+                k_strlcpy(g_term.input_buf, g_term.cmd_history[g_term.cmd_history_pos], INPUT_MAX);
+            }
+            g_term.input_len = (int)k_strlen(g_term.input_buf);
+        }
+        return;
+    }
+    /* PageUp / PageDown: terminal gecmisinde sayfa kaydir */
+    if (scancode == 0x49 || scancode == 0x51) {
+        int cw = 0, content_h = 250;
+        if (gui_window_content_size(win_id, &cw, &content_h) == 0) {
+            int rows = kterm_visible_rows(content_h);
+            kterm_set_scroll(win_id, (scancode == 0x49) ? rows : -rows);
+        }
+        return;
+    }
+
     if (ch == '\n' || ch == '\r') {
         kterm_execute_command();
-    } else if (ch == '\b') {
+        return;
+    }
+
+    /* Yazmak gecmis gezinmesini bitirir ve en alt satira doner. */
+    g_term.cmd_history_pos = g_term.cmd_history_count;
+    g_term.scroll_offset = 0;
+
+    if (ch == '\b') {
         if (g_term.input_len > 0) {
             g_term.input_buf[--g_term.input_len] = '\0';
         }
@@ -725,6 +858,14 @@ static void kterm_on_key(int win_id, char ch, uint8_t scancode) {
         g_term.input_buf[g_term.input_len++] = ch;
         g_term.input_buf[g_term.input_len] = '\0';
     }
+}
+
+/* Cekirdek eski (2 argumanli) kanca yalnizca ch!=0 basilmalari iletiyor;
+ * ok tuslari (ch=0) icin genisletilmis kancayi kullaniyoruz. */
+static void kterm_on_key_ex(int win_id, char ch, uint8_t scancode, int pressed, uint8_t mods) {
+    (void)mods;
+    if (!pressed) return;
+    kterm_on_key(win_id, ch, scancode);
 }
 
 /* ÇİZİM CALLBACK FONKSİYONU */
@@ -745,14 +886,53 @@ void kterm_draw_cb(gui_window_t *win, int cx, int cy, int cw, int ch) {
     int margin_y = 10;
     int line_height = 14;
 
-    /* 2. Geçmiş satırları kendi renkleriyle çiz */
-    int current_y = cy + margin_y;
-    for (int i = 0; i < TERM_ROWS; i++) {
-        if (g_term.lines[i].text[0] != '\0') {
-            ui_draw_text(g_term.lines[i].text, cx + margin_x, current_y, g_term.lines[i].color, bg_color, 14.0f);
-            current_y += line_height;
-        }
+    /* 2. Gorunur gecmis satirlari (scrollback + kaydirma) */
+    int visible_rows = kterm_visible_rows(ch);
+    int total = g_term.line_count;
+    int max_scroll = total - visible_rows;
+    if (max_scroll < 0) max_scroll = 0;
+    if (g_term.scroll_offset > max_scroll) g_term.scroll_offset = max_scroll;
+    if (g_term.scroll_offset < 0) g_term.scroll_offset = 0;
+
+    int prompt_rel_y = ch - margin_y - line_height;
+    int start_index = 0;
+    int count_to_draw = 0;
+
+    if (g_term.scroll_offset == 0 && total < visible_rows) {
+        /* Az satir varsa eski gorunumu koru: prompt satirlarin hemen altinda */
+        start_index = 0;
+        count_to_draw = total;
+        prompt_rel_y = margin_y + total * line_height;
+    } else {
+        start_index = total - visible_rows - g_term.scroll_offset;
+        if (start_index < 0) start_index = 0;
+        count_to_draw = total - start_index;
+        if (count_to_draw > visible_rows) count_to_draw = visible_rows;
     }
+
+    int draw_y = cy + margin_y;
+    for (int i = 0; i < count_to_draw; i++) {
+        const kterm_line_t *ln = &g_term.lines[start_index + i];
+        ui_draw_text(ln->text, cx + margin_x, draw_y, ln->color, bg_color, 14.0f);
+        draw_y += line_height;
+    }
+
+    /* Kaydirma cubugu: yalnizca gecmis gorunur alani asarsa */
+    if (max_scroll > 0) {
+        int track_x = cx + cw - 12;
+        int track_y = cy + margin_y;
+        int track_h = ch - margin_y * 2;
+        if (track_h < 20) track_h = 20;
+        int thumb_h = (track_h * visible_rows) / total;
+        if (thumb_h < 20) thumb_h = 20;
+        if (thumb_h > track_h) thumb_h = track_h;
+        int thumb_y = track_y;
+        thumb_y += ((track_h - thumb_h) * (max_scroll - g_term.scroll_offset)) / max_scroll;
+        graphics_fill_rect(track_x, track_y, 4, track_h, graphics_rgb(42, 46, 64));
+        graphics_draw_rounded_rect(track_x - 1, thumb_y, 6, thumb_h, 3, graphics_rgb(137, 220, 235));
+    }
+
+    int current_y = cy + prompt_rel_y;
 
     /* 3. Dinamik Prompt ve Kullanıcı Girdisi ([/ramfs] > ) */
     char prompt_dir[140];
@@ -805,7 +985,12 @@ void kterm_open(void) {
     g_run_depth = 0;
     k_strlcpy(g_term.cwd_path, "/", sizeof(g_term.cwd_path));
 
-    for (int i = 0; i < TERM_ROWS; i++) {
+    g_term.line_count = 0;
+    g_term.scroll_offset = 0;
+    g_term.cmd_history_count = 0;
+    g_term.cmd_history_pos = 0;
+    g_term.cmd_draft[0] = '\0';
+    for (int i = 0; i < TERM_SCROLLBACK; i++) {
         g_term.lines[i].text[0] = '\0';
         g_term.lines[i].color = graphics_rgb(202, 211, 245);
     }
@@ -814,8 +999,10 @@ void kterm_open(void) {
     kterm_append_line("KayaOS Terminal v1.0", graphics_rgb(137, 220, 235));
     kterm_append_line("Yardım için 'help' yazın.", graphics_rgb(140, 143, 161));
 
-    gui_set_key_callback(win, kterm_on_key);
+    gui_set_key_ex_callback(win, kterm_on_key_ex);
     gui_set_close_callback(win, kterm_on_close);
+    gui_set_wheel_callback(win, kterm_on_wheel);
+    gui_set_mouse_callback(win, kterm_on_mouse);
 
     g_term_active = true;
 }

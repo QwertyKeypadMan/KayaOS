@@ -327,12 +327,16 @@ int https_get_raw(const uint8_t ip_bytes[4], int port, const char *path,
     }
 
     /* ---- HTTP istegini TLS uzerinden gonder ---- */
-    char request[256];
+    char request[1024];
     k_strlcpy(request, "GET ", sizeof(request));
     k_strlcat(request, path, sizeof(request));
     k_strlcat(request, " HTTP/1.1\r\nHost: ", sizeof(request));
     k_strlcat(request, host_header, sizeof(request));
-    k_strlcat(request, "\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n", sizeof(request));
+    k_strlcat(request, "\r\nUser-Agent: KayaOS-Browser/2.0\r\n"
+                       "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,"
+                       "image/avif,image/webp,image/apng,image/*,*/*;q=0.8\r\n"
+                       "Accept-Encoding: gzip, deflate\r\n"
+                       "Connection: close\r\n\r\n", sizeof(request));
 
     size_t req_len = k_strlen(request);
     size_t sent = 0;

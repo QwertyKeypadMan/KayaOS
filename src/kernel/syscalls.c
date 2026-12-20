@@ -22,6 +22,7 @@
 #include "kernel/kwin.h"
 #include "kernel/kapp.h"
 #include "kernel/shm.h"
+#include "kernel/kzip.h"
 #include "kernel/kclock.h"
 #include "kernel/audio/audio.h"
 #include "kernel/driver/audio/ac97.h"
@@ -129,6 +130,7 @@ typedef int32_t handle_t;
 #define FS_ACT_MKDIR          408   /* M8: dizin olustur */
 #define FS_ACT_REMOVE         409   /* M8: dosya/dizin sil */
 #define FS_ACT_INFO           410   /* M8b: RAMFS istatistikleri */
+#define FS_ACT_UNZIP          411   /* M9: zip'i RAMFS'e cikart */
 
 /* M8b: ses action'lari. */
 #define AUDIO_ACT_INFO        601
@@ -230,6 +232,16 @@ typedef struct {
     uint32_t used_bytes;
     uint32_t total_bytes;
 } sys_msg_fs_info_t;
+
+/* M9: filemanager.kapp icin zip cikartma (yol tabanli).
+ * zip_path  : RAMFS icindeki .zip dosyasinin tam yolu
+ * dest_name : zip'in yaninda olusturulacak klasor adi
+ * skipped   : desteklenmeyen girdi sayisi (cikis, NULL olabilir) */
+typedef struct {
+    const char *zip_path;
+    const char *dest_name;
+    int *skipped;
+} sys_msg_fs_unzip_t;
 
 typedef struct {
     bool present;
@@ -492,6 +504,56 @@ static int sys_fs_info(sys_msg_fs_info_t *out) {
     out->used_bytes = (uint32_t)ramfs_used_bytes();
     out->total_bytes = (uint32_t)ramfs_total_bytes();
     return 0;
+}
+
+/* M9: filemanager.kapp -- .zip dosyasini RAMFS icinde cikartir.
+ * zip_path'in bulundugu dizin hedef alinir ve dest_name adinda bir klasor
+ * olusturulur (kzip_extract_all_to_ramfs davranisi). Donus: cikarilan
+ * dosya sayisi (>=0) veya negatif hata. */
+static int sys_fs_unzip(sys_msg_fs_unzip_t *msg) {
+    extern void *kmalloc(size_t size);
+    extern void kfree(void *ptr);
+
+    if (msg == NULL || msg->zip_path == NULL || msg->dest_name == NULL) return -1;
+    if (msg->dest_name[0] == '\0') return -1;
+
+    int znode = ramfs_resolve(ramfs_root(), msg->zip_path);
+    if (znode < 0) return -1;
+    const ramfs_node_t *zn = ramfs_get(znode);
+    if (zn == NULL || zn->type != RAMFS_NODE_FILE) return -1;
+    if (zn->size == 0) return -1;
+
+    /* zip'in bulundugu dizini bul (yolun son '/' karakterine kadar). */
+    char parent_path[256];
+    int last_slash = 0;
+    int len = (int)k_strlen(msg->zip_path);
+    for (int i = 0; i < len; i++) {
+        if (msg->zip_path[i] == '/') last_slash = i;
+    }
+    if (last_slash <= 0) {
+        k_strlcpy(parent_path, "/", sizeof(parent_path));
+    } else {
+        int n = last_slash;
+        if (n >= (int)sizeof(parent_path)) n = (int)sizeof(parent_path) - 1;
+        for (int i = 0; i < n; i++) parent_path[i] = msg->zip_path[i];
+        parent_path[n] = '\0';
+    }
+    int parent_node = ramfs_resolve(ramfs_root(), parent_path);
+    if (parent_node < 0) parent_node = ramfs_root();
+
+    kzip_archive_t *archive = (kzip_archive_t *)kmalloc(sizeof(kzip_archive_t));
+    if (archive == NULL) return -1;
+
+    int entries = kzip_open((const uint8_t *)zn->data, zn->size, archive);
+    if (entries < 0) {
+        kfree(archive);
+        return -2;
+    }
+
+    int extracted = kzip_extract_all_to_ramfs(archive, parent_node, msg->dest_name);
+    if (msg->skipped != NULL) *msg->skipped = archive->skipped_count;
+    kfree(archive);
+    return extracted;
 }
 
 static int sys_audio_info(sys_msg_audio_info_t *out) {
@@ -909,6 +971,9 @@ int sys_invoke(handle_t handle, uint32_t action, void *arg) {
             if (action == FS_ACT_INFO) {
                 return sys_fs_info((sys_msg_fs_info_t*)arg);
             }
+            if (action == FS_ACT_UNZIP) {
+                return sys_fs_unzip((sys_msg_fs_unzip_t*)arg);
+            }
             break;
 
         /* -------------------------------------------------------------
@@ -971,6 +1036,30 @@ int sys_invoke(handle_t handle, uint32_t action, void *arg) {
             if (action == WIN_ACT_TEXT_FT_WIDTH) {
                 kwin_text_width_t *msg = (kwin_text_width_t*)arg;
                 return kwin_text_ft_width(msg->text, msg->size_x10);
+            }
+            if (action == WIN_ACT_PNG) {
+                kwin_png_t *msg = (kwin_png_t*)arg;
+                return kwin_png(msg->win, msg->x, msg->y, msg->asset);
+            }
+            if (action == WIN_ACT_ROUND) {
+                kwin_round_t *msg = (kwin_round_t*)arg;
+                return kwin_round(msg->win, msg->x, msg->y, msg->w, msg->h,
+                                  msg->radius, msg->color);
+            }
+            if (action == WIN_ACT_ROUND_ALPHA) {
+                kwin_round_t *msg = (kwin_round_t*)arg;
+                return kwin_round_alpha(msg->win, msg->x, msg->y, msg->w, msg->h,
+                                        msg->radius, msg->color, msg->alpha);
+            }
+            if (action == WIN_ACT_NOTIFY) {
+                return kwin_notify((const char *)arg);
+            }
+            if (action == WIN_ACT_OPEN_NOTEPAD) {
+                return kwin_open_notepad((const char *)arg);
+            }
+            if (action == WIN_ACT_GET_SIZE) {
+                kwin_size_t *msg = (kwin_size_t*)arg;
+                return kwin_get_size(msg->win, &msg->w, &msg->h);
             }
             break;
 

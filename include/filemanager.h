@@ -19,6 +19,7 @@ void fm_draw_sidebar(int cx, int cy, int ch);
 void fm_draw_file_list(int cx, int cy, int cw, int ch);
 void fm_draw_statusbar(int cx, int cy, int cw, int ch);
 void fm_handle_mouse(int win_id, int mouse_x, int mouse_y, uint8_t buttons);
+void fm_handle_wheel(int win_id, int mouse_x, int mouse_y, int delta);
 void fm_change_directory(int target_node, const char *path);
 void fm_select_item(int index);
 void fm_open_selected(void);

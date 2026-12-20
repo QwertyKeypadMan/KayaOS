@@ -16,6 +16,9 @@ static int g_win = -1;
 static gui_draw_cb_t g_draw_cb = NULL;
 static gui_key_cb_t g_key_cb = NULL;
 static gui_close_cb_t g_close_cb = NULL;
+static gui_mouse_cb_t g_mouse_cb = NULL;
+static gui_wheel_cb_t g_wheel_cb = NULL;
+static int g_mouse_repeat = 1;
 static int g_content_w = 438;
 static int g_content_h = 250;
 static int g_quit = 0;
@@ -95,9 +98,36 @@ void graphics_fill_rect(int x, int y, int w, int h, uint32_t color) {
     if (g_win >= 0) kaya_win_rect(g_win, x, y, w, h, color);
 }
 
+void graphics_draw_rounded_rect(int x, int y, int w, int h, int r, uint32_t color) {
+    if (g_win >= 0) kaya_win_round(g_win, x, y, w, h, r, color);
+}
+
+void fill_rounded_rect_alpha(int x, int y, int w, int h, int r,
+                             uint32_t color, uint8_t alpha) {
+    if (g_win >= 0) kaya_win_round_alpha(g_win, x, y, w, h, r, color, (int)alpha);
+}
+
+int gui_draw_png(const char *asset_name, int dest_x, int dest_y) {
+    if (g_win < 0 || asset_name == NULL) return -1;
+    return kaya_win_png(g_win, dest_x, dest_y, asset_name);
+}
+
 int graphics_width(void) { return g_content_w; }
 int graphics_height(void) { return g_content_h; }
 void graphics_present(void) { }
+
+int gui_window_content_size(int win_id, int *out_w, int *out_h) {
+    if (win_id != g_win) return -1;
+    int cw = g_content_w;
+    int ch = g_content_h;
+    if (kaya_win_get_size(g_win, &cw, &ch) == 0) {
+        if (cw > 0) g_content_w = cw;
+        if (ch > 0) g_content_h = ch;
+    }
+    if (out_w != NULL) *out_w = g_content_w;
+    if (out_h != NULL) *out_h = g_content_h;
+    return 0;
+}
 
 /* --- GUI ----------------------------------------------------------------- */
 int opa_window_create(const char *title, int custom_w, int custom_h,
@@ -108,6 +138,8 @@ int opa_window_create(const char *title, int custom_w, int custom_h,
     g_draw_cb = draw_cb;
     g_key_cb = NULL;
     g_close_cb = NULL;
+    g_mouse_cb = NULL;
+    g_wheel_cb = NULL;
     g_content_w = ((custom_w > 0) ? custom_w : 400) - 2;
     g_content_h = ((custom_h > 0) ? custom_h : 280) - 30;
     g_quit = 0;
@@ -120,6 +152,18 @@ void gui_set_key_callback(int win, gui_key_cb_t cb) {
 
 void gui_set_close_callback(int win, gui_close_cb_t cb) {
     if (win == g_win) g_close_cb = cb;
+}
+
+void gui_set_mouse_callback(int win, gui_mouse_cb_t cb) {
+    if (win == g_win) g_mouse_cb = cb;
+}
+
+void gui_set_wheel_callback(int win, gui_wheel_cb_t cb) {
+    if (win == g_win) g_wheel_cb = cb;
+}
+
+void kcompat_set_mouse_repeat(int count) {
+    g_mouse_repeat = (count > 1) ? count : 1;
 }
 
 int close_window(int win) {
@@ -137,7 +181,11 @@ void ui_draw_text(const char *text, int x, int y, uint32_t fg, uint32_t bg,
 }
 
 void gui_notify(const char *text) {
-    if (text != NULL) kaya_logf("[KCOMPAT] notify: %s", text);
+    if (text != NULL) kaya_notify(text);
+}
+
+void notepad_open(const char *path) {
+    kaya_open_notepad(path != NULL ? path : "");
 }
 
 int kcompat_pump(void) {
@@ -147,13 +195,38 @@ int kcompat_pump(void) {
     while (kaya_win_poll(g_win, &ev) == 1) {
         if (ev.type == KWIN_EV_KEY && ev.pressed) {
             if (g_key_cb != NULL) g_key_cb(g_win, (char)ev.ch, (uint8_t)ev.scancode);
+        } else if (ev.type == KWIN_EV_MOUSE) {
+            if (g_mouse_cb != NULL) {
+                /* kwin, x'i icerik alanina gore 1 px sola kaydirir; cekirdek
+                 * gui.c ise callback'e win->x'e gore x verir. Aradaki farki
+                 * kapatmak icin +1. */
+                int mx = ev.x + 1;
+                for (int i = 0; i < g_mouse_repeat; i++) {
+                    g_mouse_cb(g_win, mx, ev.y, (uint8_t)ev.buttons);
+                }
+            }
         } else if (ev.type == KWIN_EV_CLOSE) {
             if (g_close_cb != NULL) g_close_cb(g_win);
             g_quit = 1;
+        } else if (ev.type == KWIN_EV_WHEEL) {
+            if (g_wheel_cb != NULL && ev.wheel != 0) {
+                g_wheel_cb(g_win, ev.x + 1, ev.y, ev.wheel);
+            }
         }
     }
 
     if (g_quit || !kaya_win_alive(g_win)) return 0;
+
+    /* Pencere buyutuldugunde/kucultuldugunde icerik alani degisir; her
+     * karede guncel boyutu al ki uygulama cizimini yeni alana yaysin. */
+    {
+        int cw = g_content_w;
+        int ch = g_content_h;
+        if (kaya_win_get_size(g_win, &cw, &ch) == 0) {
+            if (cw > 0) g_content_w = cw;
+            if (ch > 0) g_content_h = ch;
+        }
+    }
 
     if (g_draw_cb != NULL) {
         if (kaya_win_begin(g_win) == 0) {
@@ -328,6 +401,16 @@ int ramfs_load_file(int node_id) {
     buf[total] = '\0';
     n->pub.size = total;
     n->pub.data = buf;
+    return 0;
+}
+
+int ramfs_refresh(const char *keep_path) {
+    kc_reset();
+    kc_build_dir(0, "/");
+    if (keep_path != NULL && keep_path[0] != '\0') {
+        int node = ramfs_resolve(0, keep_path);
+        if (node >= 0) return node;
+    }
     return 0;
 }
 
@@ -623,6 +706,12 @@ int run_kapp_from_ramfs_args(const char *filename, const char *args) {
 
 int run_elf_from_ramfs(const char *filename) {
     return kaya_run_elf(filename);
+}
+
+/* --- Zip (kernel kzip koprusu) ------------------------------------------- */
+int kzip_extract_path(const char *zip_path, const char *dest_name, int *skipped) {
+    if (zip_path == NULL || dest_name == NULL) return -1;
+    return kaya_fs_unzip(zip_path, dest_name, skipped);
 }
 
 /* --- Ses ----------------------------------------------------------------- */

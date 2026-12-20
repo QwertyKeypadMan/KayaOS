@@ -72,6 +72,7 @@
 #define KAYA_FS_MKDIR             408u   /* M8: dizin olustur */
 #define KAYA_FS_REMOVE            409u   /* M8: dosya/dizin sil */
 #define KAYA_FS_INFO              410u   /* M8b: RAMFS istatistikleri */
+#define KAYA_FS_UNZIP             411u   /* M9: zip'i RAMFS'e cikart */
 
 /* M8b: ses action'lari. */
 #define KAYA_AUDIO_INFO           601u
@@ -99,6 +100,15 @@
 #define KAYA_SEEK_SET             0
 #define KAYA_SEEK_CUR             1
 #define KAYA_SEEK_END             2
+
+/* M9: zip cikartma mesaji (FS_ACT_UNZIP ile ayni duzen). */
+typedef struct {
+    const char *zip_path;
+    const char *dest_name;
+    int *skipped;
+} kaya_fs_unzip_t;
+
+int kaya_fs_unzip(const char *zip_path, const char *dest_name, int *skipped);
 
 /* --- Syscall mesaj yapilari --- */
 typedef struct {
@@ -243,6 +253,8 @@ int kaya_win_text(int win, int x, int y, const char *text,
 int kaya_win_end(int win);
 int kaya_win_poll(int win, kwin_event_t *event);
 int kaya_win_alive(int win);
+/* Guncel pencere icerik alani boyutu (maximize/snap/resize sonrasi guncel). */
+int kaya_win_get_size(int win, int *w, int *h);
 
 /* --- M4: cizim altyapisi ------------------------------------------------- */
 /* FreeType destekli yazi (cekirdekte ui_draw_text). font_size_x10 = 140 ->
@@ -255,6 +267,20 @@ int kaya_win_line(int win, int x0, int y0, int x1, int y1, unsigned int color);
 /* Ham piksel tamponu gonderir (w*h, 0x00RRGGBB). Tampon syscall aninda
  * cekirdege kopyalanir. Kare icinde en fazla bir canvas yuzeyi olabilir. */
 int kaya_win_pixels(int win, int x, int y, int w, int h, const uint32_t *pixels);
+
+/* --- M9: filemanager.kapp icin zengin cizim / kopruler ------------------- */
+/* PNG varligini pencereye ciz (cekirdekte gui_draw_png). */
+int kaya_win_png(int win, int x, int y, const char *asset);
+/* Dolu yuvarlatilmis dikdortgen (graphics_draw_rounded_rect). */
+int kaya_win_round(int win, int x, int y, int w, int h, int radius,
+                   unsigned int color);
+/* Alfa karisimli yuvarlatilmis dikdortgen (fill_rounded_rect_alpha). */
+int kaya_win_round_alpha(int win, int x, int y, int w, int h, int radius,
+                         unsigned int color, int alpha);
+/* Cekirdek gui_notify ile ekran alti bildirimi. */
+int kaya_notify(const char *text);
+/* Cekirdek icindeki notepad'i verilen dosya ile ac. */
+int kaya_open_notepad(const char *path);
 
 /* --- M4: yazilim piksel canvas'i (kullanici tarafi) ----------------------
  * Tampon uygulama tarafindan saglanir (ornegin static uint32_t dizi).

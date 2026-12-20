@@ -203,6 +203,18 @@ int kaya_win_alive(int win) {
     return kaya_syscall(HANDLE_WINDOW, WIN_ACT_ALIVE, &m);
 }
 
+int kaya_win_get_size(int win, int *w, int *h) {
+    kwin_size_t m;
+    m.win = win;
+    m.w = 0;
+    m.h = 0;
+    int rc = kaya_syscall(HANDLE_WINDOW, WIN_ACT_GET_SIZE, &m);
+    if (rc != 0) return rc;
+    if (w != 0) *w = m.w;
+    if (h != 0) *h = m.h;
+    return 0;
+}
+
 /* --- M4: pencere cizim altyapisi ----------------------------------------- */
 int kaya_win_text_ft(int win, int x, int y, const char *text,
                      unsigned int color, unsigned int bg, int font_size_x10) {
@@ -239,6 +251,53 @@ int kaya_win_pixels(int win, int x, int y, int w, int h, const uint32_t *pixels)
     m.w = w; m.h = h;
     m.pixels = pixels;
     return kaya_syscall(HANDLE_WINDOW, WIN_ACT_PIXELS, &m);
+}
+
+/* --- M9: filemanager.kapp icin zengin cizim / kopruler ------------------- */
+int kaya_win_png(int win, int x, int y, const char *asset) {
+    kwin_png_t m;
+    m.win = win;
+    m.x = x; m.y = y;
+    m.asset = asset;
+    return kaya_syscall(HANDLE_WINDOW, WIN_ACT_PNG, &m);
+}
+
+int kaya_win_round(int win, int x, int y, int w, int h, int radius,
+                   unsigned int color) {
+    kwin_round_t m;
+    m.win = win;
+    m.x = x; m.y = y; m.w = w; m.h = h;
+    m.radius = radius;
+    m.color = color;
+    m.alpha = -1;
+    return kaya_syscall(HANDLE_WINDOW, WIN_ACT_ROUND, &m);
+}
+
+int kaya_win_round_alpha(int win, int x, int y, int w, int h, int radius,
+                         unsigned int color, int alpha) {
+    kwin_round_t m;
+    m.win = win;
+    m.x = x; m.y = y; m.w = w; m.h = h;
+    m.radius = radius;
+    m.color = color;
+    m.alpha = alpha;
+    return kaya_syscall(HANDLE_WINDOW, WIN_ACT_ROUND_ALPHA, &m);
+}
+
+int kaya_notify(const char *text) {
+    return kaya_syscall(HANDLE_WINDOW, WIN_ACT_NOTIFY, (void *)text);
+}
+
+int kaya_open_notepad(const char *path) {
+    return kaya_syscall(HANDLE_WINDOW, WIN_ACT_OPEN_NOTEPAD, (void *)path);
+}
+
+int kaya_fs_unzip(const char *zip_path, const char *dest_name, int *skipped) {
+    kaya_fs_unzip_t m;
+    m.zip_path = zip_path;
+    m.dest_name = dest_name;
+    m.skipped = skipped;
+    return kaya_syscall(KAYA_HANDLE_RAMFS, KAYA_FS_UNZIP, &m);
 }
 
 int kaya_open(const char *name, int flags) {

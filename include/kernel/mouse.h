@@ -6,6 +6,7 @@
 typedef struct {
     int dx;
     int dy;
+    int wheel;          /* tekerlek: +1 yukari, -1 asagi (IntelliMouse) */
     bool left_button;
     bool right_button;
     bool middle_button;

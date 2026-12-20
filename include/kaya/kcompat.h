@@ -30,28 +30,46 @@ void *k_memset(void *dst, int c, size_t n);
 /* --- Renk / cizim -------------------------------------------------------- */
 uint32_t graphics_rgb(uint8_t r, uint8_t g, uint8_t b);
 void graphics_fill_rect(int x, int y, int w, int h, uint32_t color);
+void graphics_draw_rounded_rect(int x, int y, int w, int h, int r, uint32_t color);
+void fill_rounded_rect_alpha(int x, int y, int w, int h, int r,
+                             uint32_t color, uint8_t alpha);
 int graphics_width(void);
 int graphics_height(void);
 void graphics_present(void);
+/* Cekirdekteki PNG onbellegi uzerinden varlik cizimi (gui.c). */
+int gui_draw_png(const char *asset_name, int dest_x, int dest_y);
 
 /* --- GUI / pencere ------------------------------------------------------- */
 typedef struct gui_window gui_window_t;
 typedef void (*gui_draw_cb_t)(gui_window_t *win, int cx, int cy, int cw, int ch);
 typedef void (*gui_key_cb_t)(int win, char ch, uint8_t scancode);
 typedef void (*gui_close_cb_t)(int win);
+typedef void (*gui_mouse_cb_t)(int win, int x, int y, uint8_t buttons);
+typedef void (*gui_wheel_cb_t)(int win, int x, int y, int delta);
 
 int opa_window_create(const char *title, int custom_w, int custom_h,
                       gui_draw_cb_t draw_cb);
 void gui_set_key_callback(int win, gui_key_cb_t cb);
 void gui_set_close_callback(int win, gui_close_cb_t cb);
+void gui_set_mouse_callback(int win, gui_mouse_cb_t cb);
+void gui_set_wheel_callback(int win, gui_wheel_cb_t cb);
 int close_window(int win);
+/* Acik pencerenin guncel icerik alani genislik/yuksekligi (kernel gui.c
+ * gui_window_content_size ile ayni sozlesme). */
+int gui_window_content_size(int win_id, int *out_w, int *out_h);
 void ui_draw_text(const char *text, int x, int y, uint32_t fg, uint32_t bg,
                   float font_size);
 void gui_notify(const char *text);
+/* Cekirdek icindeki notepad uygulamasini acar (kopru syscall). */
+void notepad_open(const char *path);
 
 /* kterm dongusu: olaylari isler ve bir kare cizer. 0 = pencere kapandi. */
 int kcompat_pump(void);
 void kcompat_shutdown(void);
+/* Cekirdek gui.c, filemanager penceresi icin fare olayini hem kayitli
+ * callback'e hem de dogrudan fm_handle_mouse'a verir. Ayni davranisi
+ * korumak icin olay basina tekrar sayisi (varsayilan 1). */
+void kcompat_set_mouse_repeat(int count);
 
 /* --- Zaman --------------------------------------------------------------- */
 uint32_t kclock_ms(void);
@@ -101,6 +119,9 @@ int ramfs_root(void);
 const ramfs_node_t *ramfs_get(int node_id);
 /* Dosya icerigini talep uzerine kapp bellegine okur (cat/run icin). */
 int ramfs_load_file(int node_id);
+/* Cekirdek RAMFS'ini yeniden tarar (baska uygulama degistirdiyse).
+ * keep_path verilirse o yolun yeni dugum kimligini dondurur. */
+int ramfs_refresh(const char *keep_path);
 int ramfs_resolve(int cwd, const char *path);
 int ramfs_mkdir(int cwd, const char *path);
 int ramfs_touch(int cwd, const char *path);
@@ -116,6 +137,12 @@ const char *ramfs_error(int error);
 /* --- Uygulama baslatma --------------------------------------------------- */
 int run_kapp_from_ramfs_args(const char *filename, const char *args);
 int run_elf_from_ramfs(const char *filename);
+
+/* --- Zip (kernel kzip koprusu) ------------------------------------------- */
+/* zip_path'teki .zip dosyasini ayni dizinde dest_name klasorune cikartir.
+ * Donus: cikarilan dosya sayisi (>=0) veya negatif hata.
+ * skipped: desteklenmeyen girdi sayisi (NULL olabilir). */
+int kzip_extract_path(const char *zip_path, const char *dest_name, int *skipped);
 
 /* --- Ses (AC97) ---------------------------------------------------------- */
 typedef struct {

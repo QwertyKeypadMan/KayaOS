@@ -243,6 +243,7 @@ apps:
 	$(MAKE) -C userspace/apps/kmem
 	$(MAKE) -C userspace/apps/kshm
 	$(MAKE) -C userspace/apps/kterm
+	$(MAKE) -C userspace/apps/filemanager
 	python3 tools/mkkapp.py userspace/apps/kmon/bin/kmon.elf assets/kmon.kapp kmon
 	python3 tools/mkkapp.py userspace/apps/kpanel/bin/kpanel.elf assets/kpanel.kapp kpanel
 	python3 tools/mkkapp.py userspace/apps/kcanvas/bin/kcanvas.elf assets/kcanvas.kapp kcanvas
@@ -251,6 +252,7 @@ apps:
 	python3 tools/mkkapp.py userspace/apps/kmem/bin/kmem.elf assets/kmem.kapp kmem
 	python3 tools/mkkapp.py userspace/apps/kshm/bin/kshm.elf assets/kshm.kapp kshm
 	python3 tools/mkkapp.py userspace/apps/kterm/bin/kterm.elf assets/kterm.kapp kterm
+	python3 tools/mkkapp.py userspace/apps/filemanager/bin/filemanager.elf assets/filemanager.kapp filemanager
 	python3 tools/embed_assets.py assets $(GENERATED_DIR)
 
 $(KERNEL): $(OBJECTS) linker.ld

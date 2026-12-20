@@ -17,9 +17,13 @@
 
 extern void kserial_write(const char *s);
 extern void *kmalloc(size_t size);
+extern int gui_draw_png(const char *asset_name, int dest_x, int dest_y);
+extern void fill_rounded_rect_alpha(int x, int y, int w, int h, int r,
+                                    uint32_t color, uint8_t alpha);
+extern void notepad_open(const char *path);
 
 #define KWIN_MAX_WINDOWS   4
-#define KWIN_MAX_OPS       128
+#define KWIN_MAX_OPS       256
 #define KWIN_TEXT_MAX      64
 #define KWIN_EVENT_QUEUE   32
 
@@ -29,6 +33,9 @@ extern void *kmalloc(size_t size);
 #define KWIN_OP_PIXELS     3
 #define KWIN_OP_TEXT_FT    4
 #define KWIN_OP_LINE       5
+#define KWIN_OP_PNG        6
+#define KWIN_OP_ROUND      7
+#define KWIN_OP_ROUND_ALPHA 8
 
 /* Canvas siniri: 640x480 = 307200 piksel (1.2 MB/tampon). Uygulamalar
  * pencere icerigi kadar buyuk tek bir canvas gonderebilir. */
@@ -151,6 +158,15 @@ static void kwin_gui_draw(gui_window_t *win, int cx, int cy, int cw, int ch) {
         } else if (op->type == KWIN_OP_LINE) {
             graphics_draw_line(cx + op->x0, cy + op->y0,
                                cx + op->x1, cy + op->y1, op->color);
+        } else if (op->type == KWIN_OP_PNG) {
+            gui_draw_png(op->text, cx + op->x, cy + op->y);
+        } else if (op->type == KWIN_OP_ROUND) {
+            graphics_draw_rounded_rect(cx + op->x, cy + op->y,
+                                       op->w, op->h, op->scale, op->color);
+        } else if (op->type == KWIN_OP_ROUND_ALPHA) {
+            fill_rounded_rect_alpha(cx + op->x, cy + op->y,
+                                    op->w, op->h, op->scale,
+                                    op->color, (uint8_t)op->bg);
         }
     }
 }
@@ -166,6 +182,7 @@ static void kwin_gui_key(int win_id, char ch, uint8_t scancode, int pressed, uin
     ev.x = 0; ev.y = 0; ev.buttons = 0;
     ev.pressed = pressed ? 1 : 0;
     ev.mods = (int)mods;
+    ev.wheel = 0;
     kwin_push_event(slot, &ev);
 
     /* M3/M4 testleri basilma olaylarini sayar; birakma olayini loglamiyoruz. */
@@ -197,6 +214,7 @@ static void kwin_gui_mouse(int win_id, int x, int y, uint8_t buttons) {
     ev.buttons = (int)buttons;
     ev.pressed = 1;
     ev.mods = (int)keyboard_get_mods();
+    ev.wheel = 0;
     kwin_push_event(slot, &ev);
 
     kserial_write("[KWIN] Fare: x=");
@@ -230,11 +248,42 @@ static void kwin_gui_mouse_move(int win_id, int x, int y, uint8_t buttons) {
     ev.buttons = (int)buttons;
     ev.pressed = 0;
     ev.mods = (int)keyboard_get_mods();
+    ev.wheel = 0;
     kwin_push_event(slot, &ev);
 
     slot->last_mouse_x = (uint32_t)rx;
     slot->last_mouse_y = (uint32_t)y;
     slot->last_mouse_buttons = (int)buttons;
+}
+
+static void kwin_gui_wheel(int win_id, int x, int y, int delta) {
+    kwin_slot_t *slot = kwin_find(win_id);
+    if (slot == NULL || delta == 0) return;
+
+    int rx = x - 1;
+    if (rx < 0) rx = 0;
+
+    kwin_event_t ev;
+    ev.type = KWIN_EV_WHEEL;
+    ev.ch = 0;
+    ev.scancode = 0;
+    ev.x = rx;
+    ev.y = y;
+    ev.buttons = 0;
+    ev.pressed = 1;
+    ev.mods = (int)keyboard_get_mods();
+    ev.wheel = delta;
+    kwin_push_event(slot, &ev);
+
+    kserial_write("[KWIN] Tekerlek: delta=");
+    kwin_log_int(delta);
+    kserial_write(" x=");
+    kwin_log_int(rx);
+    kserial_write(" y=");
+    kwin_log_int(y);
+    kserial_write(" (win=");
+    kwin_log_int(win_id);
+    kserial_write(")\n");
 }
 
 static void kwin_gui_close(int win_id) {
@@ -250,6 +299,7 @@ static void kwin_gui_close(int win_id) {
     ev.x = 0; ev.y = 0; ev.buttons = 0;
     ev.pressed = 0;
     ev.mods = 0;
+    ev.wheel = 0;
     kwin_push_event(slot, &ev);
 
     kserial_write("[KWIN] Pencere kapatildi (win=");
@@ -317,6 +367,7 @@ int kwin_create(const char *title, int width, int height) {
     gui_set_key_ex_callback(win, kwin_gui_key);
     gui_set_mouse_callback(win, kwin_gui_mouse);
     gui_set_mouse_move_callback(win, kwin_gui_mouse_move);
+    gui_set_wheel_callback(win, kwin_gui_wheel);
     gui_set_close_callback(win, kwin_gui_close);
 
     kserial_write("[KWIN] Pencere acildi (win=");
@@ -500,6 +551,62 @@ int kwin_text_ft_width(const char *text, int size_x10) {
     return ui_text_width(text, (float)size_x10 / 10.0f);
 }
 
+/* --- M9: PNG / yuvarlatilmis dikdortgen / kopruler --------------------- */
+int kwin_png(int win, int x, int y, const char *asset) {
+    kwin_slot_t *slot = kwin_find(win);
+    if (asset == NULL || asset[0] == '\0') return -1;
+    kwin_op_t *op = kwin_next_op(slot);
+    if (op == NULL) return -1;
+    op->type = KWIN_OP_PNG;
+    op->x = x; op->y = y;
+    int i = 0;
+    while (asset[i] != '\0' && i < KWIN_TEXT_MAX - 1) {
+        op->text[i] = asset[i];
+        i++;
+    }
+    op->text[i] = '\0';
+    return 0;
+}
+
+int kwin_round(int win, int x, int y, int w, int h, int radius, uint32_t color) {
+    kwin_slot_t *slot = kwin_find(win);
+    if (w <= 0 || h <= 0) return -1;
+    kwin_op_t *op = kwin_next_op(slot);
+    if (op == NULL) return -1;
+    op->type = KWIN_OP_ROUND;
+    op->x = x; op->y = y; op->w = w; op->h = h;
+    op->scale = radius;
+    op->color = color;
+    return 0;
+}
+
+int kwin_round_alpha(int win, int x, int y, int w, int h, int radius,
+                     uint32_t color, int alpha) {
+    kwin_slot_t *slot = kwin_find(win);
+    if (w <= 0 || h <= 0) return -1;
+    if (alpha < 0) alpha = 0;
+    if (alpha > 255) alpha = 255;
+    kwin_op_t *op = kwin_next_op(slot);
+    if (op == NULL) return -1;
+    op->type = KWIN_OP_ROUND_ALPHA;
+    op->x = x; op->y = y; op->w = w; op->h = h;
+    op->scale = radius;
+    op->color = color;
+    op->bg = (uint32_t)alpha;
+    return 0;
+}
+
+int kwin_notify(const char *text) {
+    if (text == NULL) return -1;
+    gui_notify(text);
+    return 0;
+}
+
+int kwin_open_notepad(const char *path) {
+    notepad_open(path);
+    return 0;
+}
+
 int kwin_end(int win) {
     kwin_slot_t *slot = kwin_find(win);
     if (slot == NULL || !slot->alive || !slot->in_frame) return -1;
@@ -525,6 +632,7 @@ int kwin_poll(int win, kwin_event_t *out) {
         fev.buttons = 0;
         fev.pressed = focused;
         fev.mods = 0;
+        fev.wheel = 0;
         kwin_push_event(slot, &fev);
     }
 
@@ -539,6 +647,26 @@ int kwin_poll(int win, kwin_event_t *out) {
 int kwin_alive(int win) {
     kwin_slot_t *slot = kwin_find(win);
     return (slot != NULL && slot->alive) ? 1 : 0;
+}
+
+int kwin_get_size(int win, int *out_w, int *out_h) {
+    kwin_slot_t *slot = kwin_find(win);
+    if (slot == NULL || !slot->alive) return -1;
+
+    int cw = 0, ch = 0;
+    if (gui_window_content_size(win, &cw, &ch) != 0) return -1;
+    if (out_w) *out_w = cw;
+    if (out_h) *out_h = ch;
+    return 0;
+}
+
+bool kwin_is_kapp_gui_window(int gui_win_id) {
+    for (int i = 0; i < KWIN_MAX_WINDOWS; i++) {
+        if (g_slots[i].used && g_slots[i].alive && g_slots[i].win_id == gui_win_id) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void kwin_close_owner(uint32_t pid) {

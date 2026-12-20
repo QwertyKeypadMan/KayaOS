@@ -234,6 +234,13 @@ void ramfs_init(void)
         "NOTIFY \"Çizim dosyası yüklendi\"\n",
         false);
 
+    /* M9: filemanager.kapp zip cikartma demosu. */
+    const asset_t *demo_zip = asset_find("demo.zip");
+    if (demo_zip != NULL && demo_zip->data != NULL && demo_zip->size > 0) {
+        ramfs_write_binary(0, "/Userspace/Desktop/demo.zip",
+                           demo_zip->data, demo_zip->size, false);
+    }
+
     /* Ring3 test uygulamasi: derleme sirasinda assets/hello.elf olarak
      * gomulur ve hem kokte hem /Userspace/Apps altinda gorunur. */
     const asset_t *hello = asset_find("hello.elf");
@@ -294,6 +301,13 @@ void ramfs_init(void)
     if (kterm != NULL && kterm->data != NULL && kterm->size > 0) {
         ramfs_write_binary(0, "/kterm.kapp", kterm->data, kterm->size, false);
         ramfs_write_binary(0, "/Userspace/Apps/kterm.kapp", kterm->data, kterm->size, false);
+    }
+
+    /* M9: dosya yoneticisi Ring3 uygulamasi (PNG + fare + zip). */
+    const asset_t *filemanager = asset_find("filemanager.kapp");
+    if (filemanager != NULL && filemanager->data != NULL && filemanager->size > 0) {
+        ramfs_write_binary(0, "/filemanager.kapp", filemanager->data, filemanager->size, false);
+        ramfs_write_binary(0, "/Userspace/Apps/filemanager.kapp", filemanager->data, filemanager->size, false);
     }
 
     /* M2 negatif test dosyalari: .kapp dogrulama yollarini denemek icin.

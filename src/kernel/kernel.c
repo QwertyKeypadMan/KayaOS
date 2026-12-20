@@ -179,23 +179,47 @@ void kernel_main(uint32_t magic, uint32_t mb_addr)
     uint8_t kb_mods;
     bool is_clicked = false;
     bool is_right_clicked = false;
-	
-	
+    bool mouse_left_down = false;
+    bool mouse_right_down = false;
 
     while (1) {
-        if (mouse_poll(&mouse_pkt)) {
-            mouse_x += mouse_pkt.dx;
-            mouse_y -= mouse_pkt.dy;
+        /* Bir karede gelebilecek tum PS/2 fare paketlerini bosalt. Doom gibi
+         * agir bir pencere cizerken paket kuyrugu birikip tusa birakildiktan
+         * sonra da imlecin hareket etmeye devam etmesine yol aciyordu. */
+        int mouse_dx = 0;
+        int mouse_dy = 0;
+        bool mouse_moved = false;
+        bool left_pressed_in_batch = false;
+        bool right_pressed_in_batch = false;
+
+        while (mouse_poll(&mouse_pkt)) {
+            mouse_moved = true;
+            mouse_dx += mouse_pkt.dx;
+            mouse_dy += mouse_pkt.dy;
+            mouse_left_down = mouse_pkt.left_button;
+            mouse_right_down = mouse_pkt.right_button;
+            if (mouse_pkt.left_button) left_pressed_in_batch = true;
+            if (mouse_pkt.right_button) right_pressed_in_batch = true;
+            if (mouse_pkt.wheel != 0) {
+                gui_add_wheel(mouse_pkt.wheel);
+            }
+        }
+
+        if (mouse_moved) {
+            mouse_x += mouse_dx;
+            mouse_y -= mouse_dy;
 
             if (mouse_x < 0) mouse_x = 0;
             if (mouse_y < 0) mouse_y = 0;
             if (mouse_x >= (int)graphics_width()) mouse_x = graphics_width() - 1;
             if (mouse_y >= (int)graphics_height()) mouse_y = graphics_height() - 1;
-
-            is_clicked = mouse_pkt.left_button;
-            is_right_clicked = mouse_pkt.right_button;
             ksaver_poke();
         }
+
+        /* Basip birakma ayni karede olsa bile tik kaybolmasin: o karede
+         * basili goster, bir sonraki karede fiziksel duruma don. */
+        is_clicked = mouse_left_down || left_pressed_in_batch;
+        is_right_clicked = mouse_right_down || right_pressed_in_batch;
 
         if (keyboard_try_read_event_ex(&kb_char, &kb_scancode, &kb_pressed, &kb_mods)) {
             { bool sv_was_active = ksaver_active(); ksaver_poke();
@@ -212,5 +236,6 @@ void kernel_main(uint32_t magic, uint32_t mb_addr)
         gui_draw();
     }
 	
+
 
 }

@@ -13,6 +13,11 @@
 #include "kernel/file_assoc.h"
 #include "kernel/notepad.h"
 #include "kernel/kzip.h"
+#include "kernel/kapp.h"
+#include "kernel/kclock.h"
+
+extern void *kmalloc(size_t size);
+extern void kfree(void *ptr);
 
 /* ----------------------------------------------------------------------------
  * Makrolar ve Sabitler
@@ -24,6 +29,9 @@
 #define COL_HEADER_HEIGHT   24
 #define STATUSBAR_HEIGHT    24
 #define ROW_HEIGHT          36
+/* 640x420 pencere: icerik alani 420 - 28 (baslik) - 2 (cerceve) = 390 px.
+ * gui.c draw callback'ine ch=390 verir; fare rel_y de bu alana goredir. */
+#define FM_CONTENT_HEIGHT   390
 
 /* Modern Slate / Dark Tema Renkleri */
 #define FM_COLOR_BG         graphics_rgb(20, 22, 28)
@@ -60,6 +68,13 @@ typedef struct {
 } fm_state_t;
 
 static fm_state_t g_fm;
+
+/* Cift tiklama tespiti (ayni fiziksel tik birden fazla kez teslim edilir). */
+#define FM_DOUBLE_CLICK_MS 400
+#define FM_CLICK_DEDUPE_MS 40
+static uint32_t g_fm_last_click_ms = 0;
+static int g_fm_last_click_row = -1;
+static uint32_t g_fm_dup_ms = 0;
 
 /* Extern GUI Yardımcıları */
 extern void fill_rounded_rect_alpha(int x, int y, int w, int h, int r, uint32_t color, uint8_t alpha);
@@ -126,6 +141,16 @@ static void fm_draw_icon(int x, int y, bool is_dir) {
     }
 }
 
+/* Guncel icerik alani yuksekligi (maximize/snap/resize sonrasi guncel).
+ * Pencere boyutu henuz bilinmiyorsa 640x420 varsayilanina duser. */
+static int fm_current_content_height(void) {
+    int w = 0, h = 0;
+    if (g_fm.win_id >= 0 && gui_window_content_size(g_fm.win_id, &w, &h) == 0 && h > 0) {
+        return h;
+    }
+    return FM_CONTENT_HEIGHT;
+}
+
 static void fm_refresh_list(void) {
     g_fm.item_count = 0;
     g_fm.selected_index = -1;
@@ -147,6 +172,16 @@ static void fm_refresh_list(void) {
         }
         child = cnode->next_sibling;
     }
+
+    /* Kaydirma konumunu yeni listeye gore sinirla; eski tiklama gecmisini sifirla. */
+    int content_h = fm_current_content_height();
+    int visible_rows = (content_h - STATUSBAR_HEIGHT - TOOLBAR_HEIGHT - COL_HEADER_HEIGHT) / ROW_HEIGHT;
+    if (visible_rows < 1) visible_rows = 1;
+    int max_offset = g_fm.item_count - visible_rows;
+    if (max_offset < 0) max_offset = 0;
+    if (g_fm.scroll_offset > max_offset) g_fm.scroll_offset = max_offset;
+    if (g_fm.scroll_offset < 0) g_fm.scroll_offset = 0;
+    g_fm_last_click_row = -1;
 }
 
 /* ============================================================================
@@ -203,9 +238,15 @@ void fm_open_selected(void) {
             return;
         }
 
-        kzip_archive_t archive;
-        int entry_count = kzip_open((const uint8_t *)znode->data, znode->size, &archive);
+        /* kzip_archive_t ~40KB: kernel stack'te degil heap'te tutulmali. */
+        kzip_archive_t *archive = (kzip_archive_t *)kmalloc(sizeof(kzip_archive_t));
+        if (!archive) {
+            gui_notify("Zip icin bellek yetersiz");
+            return;
+        }
+        int entry_count = kzip_open((const uint8_t *)znode->data, znode->size, archive);
         if (entry_count < 0) {
+            kfree(archive);
             gui_notify("Gecersiz veya desteklenmeyen .zip");
             return;
         }
@@ -214,13 +255,15 @@ void fm_open_selected(void) {
         k_strlcpy(dest_folder, item->name, sizeof(dest_folder));
         dest_folder[name_len - 4] = '\0'; /* ".zip" kirp */
 
-        int extracted = kzip_extract_all_to_ramfs(&archive, g_fm.current_node, dest_folder);
+        int extracted = kzip_extract_all_to_ramfs(archive, g_fm.current_node, dest_folder);
+        int skipped = archive->skipped_count;
+        kfree(archive);
         if (extracted >= 0) {
             char msg[96];
             k_strlcpy(msg, "Zip cikartildi: ", sizeof(msg));
             k_strlcat(msg, dest_folder, sizeof(msg));
             gui_notify(msg);
-            if (archive.skipped_count > 0) {
+            if (skipped > 0) {
                 gui_notify("Bazi girdiler atlandi (desteklenmeyen format)");
             }
         } else {
@@ -228,6 +271,20 @@ void fm_open_selected(void) {
         }
 
         fm_refresh_list();
+        return;
+    }
+
+    /* .kapp uygulamalari: cift tikla -> Ring3 surec olarak baslat */
+    if (name_len > 5 &&
+        item->name[name_len - 5] == '.' &&
+        (item->name[name_len - 4] == 'k' || item->name[name_len - 4] == 'K') &&
+        (item->name[name_len - 3] == 'a' || item->name[name_len - 3] == 'A') &&
+        (item->name[name_len - 2] == 'p' || item->name[name_len - 2] == 'P') &&
+        (item->name[name_len - 1] == 'p' || item->name[name_len - 1] == 'P')) {
+        int rc = run_kapp_from_ramfs_args(full_path, NULL);
+        if (rc < 0) {
+            gui_notify("Uygulama baslatilamadi");
+        }
         return;
     }
 
@@ -328,6 +385,27 @@ void fm_draw_file_list(int cx, int cy, int cw, int ch) {
 
         draw_y += ROW_HEIGHT;
     }
+
+    /* 3. Kaydirma cubugu (oge sayisi gorunen satirlari asarsa) */
+    if (g_fm.item_count > visible_rows && visible_rows > 0) {
+        int track_x = cx + cw - 6;
+        int track_y = list_y + 6;
+        int track_h = list_h - 12;
+        if (track_h > 0) {
+            fill_rounded_rect_alpha(track_x, track_y, 3, track_h, 1,
+                                    FM_COLOR_BORDER, 180);
+            int thumb_h = (track_h * visible_rows) / g_fm.item_count;
+            if (thumb_h < 20) thumb_h = 20;
+            if (thumb_h > track_h) thumb_h = track_h;
+            int max_off = g_fm.item_count - visible_rows;
+            int thumb_y = track_y;
+            if (max_off > 0) {
+                thumb_y += ((track_h - thumb_h) * g_fm.scroll_offset) / max_off;
+            }
+            fill_rounded_rect_alpha(track_x, thumb_y, 3, thumb_h, 1,
+                                    FM_COLOR_ACCENT, 230);
+        }
+    }
 }
 
 void fm_draw_statusbar(int cx, int cy, int cw, int ch) {
@@ -395,22 +473,64 @@ void fm_handle_mouse(int win_id, int mouse_x, int mouse_y, uint8_t buttons) {
     }
 
     int content_top = TOOLBAR_HEIGHT;
-    int content_bottom = 420 - STATUSBAR_HEIGHT;
+    int content_bottom = fm_current_content_height() - STATUSBAR_HEIGHT;
 
     /* 2. Tam Genişlikte Dosya Listesi Etkileşimi */
     int list_top = content_top + COL_HEADER_HEIGHT;
     if (mouse_y >= list_top && mouse_y < content_bottom) {
         int clicked_row = (mouse_y - list_top - 4) / ROW_HEIGHT + g_fm.scroll_offset;
-        
+
         if (clicked_row >= 0 && clicked_row < g_fm.item_count) {
-            if (g_fm.selected_index == clicked_row) {
+            uint32_t now = kclock_ms();
+
+            /* gui.c ayni fiziksel tiklamayi hem callback hem dogrudan
+             * teslim eder. Ilk isleme (ornegin .kapp baslatma ya da dizin
+             * degistirme) 40 ms'den uzun surebilir; bu yuzden tekrar
+             * penceresini islem bittikten sonra baslatiriz. */
+            if ((now - g_fm_dup_ms) < FM_CLICK_DEDUPE_MS) {
+                return;
+            }
+
+            bool is_double = (g_fm_last_click_row == clicked_row) &&
+                             ((now - g_fm_last_click_ms) <= FM_DOUBLE_CLICK_MS);
+
+            if (is_double) {
+                if (g_fm.selected_index != clicked_row) {
+                    fm_select_item(clicked_row);
+                }
+                g_fm_last_click_row = -1;
                 fm_open_selected();
+                g_fm_dup_ms = kclock_ms();
             } else {
                 fm_select_item(clicked_row);
+                g_fm_last_click_row = clicked_row;
+                g_fm_last_click_ms = now;
+                g_fm_dup_ms = kclock_ms();
             }
         }
         return;
     }
+}
+
+void fm_handle_wheel(int win_id, int mouse_x, int mouse_y, int delta) {
+    (void)mouse_x;
+    if (!g_fm.active || win_id != g_fm.win_id || delta == 0) return;
+
+    int list_top = TOOLBAR_HEIGHT + COL_HEADER_HEIGHT;
+    int content_bottom = fm_current_content_height() - STATUSBAR_HEIGHT;
+
+    /* Tekerlek yalnizca dosya listesi uzerindeyken kaydirir. */
+    if (mouse_y < list_top || mouse_y >= content_bottom) return;
+
+    int visible_rows = (content_bottom - list_top) / ROW_HEIGHT;
+    if (visible_rows < 1) visible_rows = 1;
+    int max_offset = g_fm.item_count - visible_rows;
+    if (max_offset < 0) max_offset = 0;
+
+    /* delta > 0 = teker yukari -> daha yukaridaki ogeler gorunur. */
+    g_fm.scroll_offset -= delta;
+    if (g_fm.scroll_offset < 0) g_fm.scroll_offset = 0;
+    if (g_fm.scroll_offset > max_offset) g_fm.scroll_offset = max_offset;
 }
 
 void fm_handle_key(int win_id, char ch, uint8_t scancode) {
@@ -432,6 +552,20 @@ void fm_handle_key(int win_id, char ch, uint8_t scancode) {
         fm_go_up_directory();
     } else if (scancode == 0x3F || ch == 'r' || ch == 'R') { /* F5 / R */
         fm_refresh_list();
+    }
+
+    /* Secili oge gorunur alanda kalsin (klavye ile gezinirken kaydir). */
+    if (g_fm.selected_index >= 0) {
+        int list_top = TOOLBAR_HEIGHT + COL_HEADER_HEIGHT;
+        int content_bottom = fm_current_content_height() - STATUSBAR_HEIGHT;
+        int visible_rows = (content_bottom - list_top) / ROW_HEIGHT;
+        if (visible_rows < 1) visible_rows = 1;
+        if (g_fm.selected_index < g_fm.scroll_offset) {
+            g_fm.scroll_offset = g_fm.selected_index;
+        } else if (g_fm.selected_index >= g_fm.scroll_offset + visible_rows) {
+            g_fm.scroll_offset = g_fm.selected_index - visible_rows + 1;
+        }
+        if (g_fm.scroll_offset < 0) g_fm.scroll_offset = 0;
     }
 }
 
@@ -462,6 +596,7 @@ void fm_open(void) {
 
     /* Callback Bağlantıları */
     gui_set_mouse_callback(win, fm_handle_mouse);
+    gui_set_wheel_callback(win, fm_handle_wheel);
     gui_set_key_callback(win, fm_handle_key);
     gui_set_close_callback(win, fm_on_close);
 }

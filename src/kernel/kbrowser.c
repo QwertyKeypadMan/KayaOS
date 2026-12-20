@@ -1,102 +1,163 @@
+/*
+ * kbrowser.c - KayaOS tarayici: ag + gezinme + GUI katmani
+ * ---------------------------------------------------------------------
+ * HTML/CSS motoru src/kernel/kbrowser/ altindaki modullerde:
+ *   kb_html.c   : HTML tokenizer/DOM, CSS cascade, stil hesabi
+ *   kb_layout.c : kutu modeli, satir akisi, tablo, display list
+ *   kb_image.c  : PNG/BMP/JPEG/ICO cozumleme, olcekli RGBA blit
+ * Bu dosya HTTP(S) getirme, gzip/deflate + chunked cozumleme, yonlendirme,
+ * gecmis, adres cubugu, cizim ve olay yonetimini ustlenir.
+ * Tum calisma tamponlari statiktir; kmalloc/kfree kullanilmaz.
+ */
 #include "kernel/gui.h"
 #include "kernel/graphics.h"
 #include "kernel/kstring.h"
 #include "kernel/apic.h"
-#include "kernel/bmp.h"
 #include "src/kernel/net/socket.h"
-#include <png.h>
+#include "kbrowser/kb_internal.h"
 #include "zlib.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 
+extern void apic_delay_ms(uint32_t ms);
 extern size_t k_strlcat(char *dest, const char *src, size_t size);
 extern int https_get_raw(const uint8_t ip_bytes[4], int port, const char *path,
-                          const char *host_header, uint8_t *out_buf, size_t out_buf_size);
-extern void *kmalloc(size_t size);
-extern void kfree(void *ptr);
+                         const char *host_header, uint8_t *out_buf, size_t out_buf_size);
 
-#define BR_COLS         100
-#define BR_LINE_COUNT   500
-#define BR_ADDR_MAX     128
-#define BR_RAW_BUF_SIZE 16384
-#define BR_IMG_BUF_SIZE 65536
-#define BR_MAX_LINKS    64
-#define BR_MAX_URL      160
-#define BR_MAX_IMAGES   4
-#define BR_HISTORY_MAX  32
-#define BR_MAX_TITLE    48
-#define BR_IMG_ROW_H    16   /* resim satirinin metin satiri cinsinden yuksekligi */
+#define BR_HISTORY_MAX      32
+#define BR_STATUS_MAX       160
+#define BR_REQUEST_MAX      1024
+#define BR_IMG_MAX_W        1600
+#define BR_IMG_MAX_H        1200
 
-typedef struct {
-    char href[BR_MAX_URL];
-} br_link_t;
+/* ---- Arayuz olculeri (pencere icerigi yerel koordinatlari) ---- */
+#define BR_MARGIN           8
+#define BR_ADDR_H           24
+#define BR_BTN_W            20
+#define BR_BTN_H            20
+#define BR_NAV_W            (BR_BTN_W * 2 + 6)
+#define BR_STATUS_H         20
+#define BR_SCROLL_W         6
+#define BR_SCROLL_GAP       4
+#define BR_WHEEL_STEP       60
 
-typedef struct {
-    char url[BR_MAX_URL];
-    bool requested;
-    bool loaded;
-    bool is_png;
-    uint8_t  raw_bmp_copy[BR_IMG_BUF_SIZE]; /* BMP: ham bayt, her frame bmp_draw ile tekrar cizilir */
-    uint32_t raw_bmp_len;
-    uint32_t *rgba;      /* PNG: decode edilmis piksel verisi (kmalloc) */
-    int width, height;
-} br_image_t;
+/* ---- Statik calisma tamponlari ---- */
+static uint8_t g_page_raw[KB_PAGE_RAW_SIZE];
+static uint8_t g_page_decode[KB_PAGE_DECODE_SIZE];
+static uint8_t g_img_raw[KB_IMG_RAW_SIZE];
+static uint8_t g_img_decode[KB_IMG_DECODE_SIZE];
+static uint8_t g_icon_raw[KB_ICON_RAW_SIZE];
 
 typedef struct {
     int win_id;
-    char addr_buf[BR_ADDR_MAX];
-    int addr_len;
+    char addr_buf[KB_ADDR_MAX];
+    int  addr_len;
 
-    char current_host[64];
-    int  current_port;
-    bool current_is_https;
-
-    char status[80];
+    char status[BR_STATUS_MAX];
     uint32_t status_color;
 
-    char page_title[BR_MAX_TITLE];
+    char history[BR_HISTORY_MAX][KB_ADDR_MAX];
+    int  history_count;
+    int  history_pos;
 
-    char lines[BR_LINE_COUNT][BR_COLS];
-    uint8_t line_link_id[BR_LINE_COUNT][BR_COLS]; /* 0 = link yok, N = links[N-1] */
-    int8_t  line_image_id[BR_LINE_COUNT];         /* -1 = resim degil, N = images[N] */
-    int line_count;
-    int scroll_offset;
+    int  scroll_y;
+    int  client_w, client_h;
+    int  content_h;
+    int  layout_w, layout_h;
+    bool doc_valid;
+    bool layout_valid;
 
-    br_link_t links[BR_MAX_LINKS];
-    int link_count;
-
-    br_image_t images[BR_MAX_IMAGES];
-    int image_count;
-
-    char history[BR_HISTORY_MAX][BR_ADDR_MAX];
-    int history_count;
-    int history_pos;
-
-    int redirect_count; /* mevcut navigasyon zincirinde takip edilen yonlendirme sayisi */
-
-    char favicon_url[BR_MAX_URL]; /* <link rel="icon"> ile bulunursa doldurulur */
-    br_image_t favicon;
+    bool     favicon_loaded;
+    uint32_t *favicon_pixels;
+    int      favicon_w, favicon_h;
 } kbrowser_state_t;
 
 static kbrowser_state_t g_browser;
 static bool g_browser_active = false;
 
-/* ===================== Kucuk Yardimcilar ===================== */
+typedef struct {
+    int btn1_x, btn1_y, btn_w, btn_h;
+    int btn2_x;
+    int addr_x, addr_y, addr_w, addr_h;
+    int status_x, status_y, status_w;
+    int content_x, content_top, content_w, content_h;
+    int scroll_x, scroll_w;
+} br_geom_t;
 
-static void u32_to_str_br(uint32_t val, char *buf) {
-    if (val == 0) { buf[0] = '0'; buf[1] = '\0'; return; }
-    char temp[12];
-    int i = 0;
-    while (val > 0) { temp[i++] = (char)('0' + (val % 10)); val /= 10; }
-    int j = 0;
-    while (i > 0) buf[j++] = temp[--i];
-    buf[j] = '\0';
+/* =====================================================================
+ * KUCUK DIZE / DEGER YARDIMCILARI
+ * ===================================================================== */
+
+static char br_low(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
 
-static bool parse_ipv4_br(const char *s, uint8_t out[4]) {
+static bool br_prefix_ci(const char *s, const char *prefix) {
+    if (!s || !prefix) return false;
+    while (*prefix) {
+        if (br_low(*s) != br_low(*prefix)) return false;
+        s++;
+        prefix++;
+    }
+    return true;
+}
+
+static bool br_ci_contains(const char *s, const char *needle) {
+    if (!s || !needle || !*needle) return false;
+    int nl = (int)k_strlen(needle);
+    int sl = (int)k_strlen(s);
+    for (int i = 0; i + nl <= sl; i++) {
+        int j = 0;
+        while (j < nl && br_low(s[i + j]) == br_low(needle[j])) j++;
+        if (j == nl) return true;
+    }
+    return false;
+}
+
+static void br_u32_to_str(uint32_t val, char *buf) {
+    char rev[12];
+    int n = 0;
+    if (val == 0) {
+        buf[0] = '0';
+        buf[1] = '\0';
+        return;
+    }
+    while (val > 0 && n < 11) {
+        rev[n++] = (char)('0' + (val % 10u));
+        val /= 10u;
+    }
+    int o = 0;
+    while (n > 0) buf[o++] = rev[--n];
+    buf[o] = '\0';
+}
+
+static void br_str_append(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0 || !src) return;
+    size_t len = k_strlen(dst);
+    if (len + 1 >= cap) return;
+    k_strlcpy(dst + len, src, cap - len);
+}
+
+static void br_str_append_u32(char *dst, size_t cap, uint32_t v) {
+    char nb[12];
+    br_u32_to_str(v, nb);
+    br_str_append(dst, cap, nb);
+}
+
+static void br_strip_fragment(char *s) {
+    if (!s) return;
+    for (; *s; s++) {
+        if (*s == '#') {
+            *s = '\0';
+            return;
+        }
+    }
+}
+
+static bool br_parse_ipv4(const char *s, uint8_t out[4]) {
     int part = 0, val = 0, digits = 0;
-    for (int i = 0; ; i++) {
+    for (int i = 0;; i++) {
         char c = s[i];
         if (c >= '0' && c <= '9') {
             val = val * 10 + (c - '0');
@@ -115,449 +176,191 @@ static bool parse_ipv4_br(const char *s, uint8_t out[4]) {
     return part == 4;
 }
 
-static int parse_uint_br(const char *s) {
-    if (s[0] == '\0') return -1;
+static int br_parse_uint(const char *s) {
+    if (!s || s[0] == '\0') return -1;
     int val = 0;
     for (int i = 0; s[i] != '\0'; i++) {
         if (s[i] < '0' || s[i] > '9') return -1;
         val = val * 10 + (s[i] - '0');
+        if (val > 1000000) return -1;
     }
     return val;
 }
 
-static bool parse_address(const char *addr_in, uint8_t ip_out[4], char *host_out, size_t host_out_size,
-                           int *port_out, char *path_out, size_t path_out_size, bool *is_https_out) {
-    const char *p = addr_in;
-    bool is_https = false;
+/* Mutlak (veya semasiz) URL'yi host/port/yol/is_https'e ayirir. */
+static bool br_parse_url(const char *url_in, uint8_t ip_out[4],
+                         char *host_out, size_t host_cap,
+                         int *port_out, char *path_out, size_t path_cap,
+                         bool *https_out) {
+    if (!url_in) return false;
+    const char *p = url_in;
+    while (*p && (unsigned char)*p <= ' ') p++;
 
-    if (k_strncmp(p, "https://", 8) == 0) {
+    bool is_https = false;
+    if (br_prefix_ci(p, "https://")) {
         p += 8;
         is_https = true;
-    } else if (k_strncmp(p, "http://", 7) == 0) {
+    } else if (br_prefix_ci(p, "http://")) {
         p += 7;
     }
 
-    char host_buf[64];
+    char host_buf[160];
     int hi = 0;
-    while (*p != '\0' && *p != ':' && *p != '/' && hi < (int)sizeof(host_buf) - 1) {
+    while (*p && *p != ':' && *p != '/' && *p != '?' && *p != '#' &&
+           hi < (int)sizeof(host_buf) - 1) {
         host_buf[hi++] = *p++;
     }
     host_buf[hi] = '\0';
-
     if (hi == 0) return false;
-    k_strlcpy(host_out, host_buf, host_out_size);
+    if (host_out && host_cap > 0) k_strlcpy(host_out, host_buf, host_cap);
 
-    if (!parse_ipv4_br(host_buf, ip_out)) {
+    if (!br_parse_ipv4(host_buf, ip_out)) {
         if (k_resolve_hostname(host_buf, ip_out) != 0) return false;
     }
 
     int port = is_https ? 443 : 80;
     if (*p == ':') {
         p++;
-        char port_buf[8];
+        char port_buf[10];
         int pi = 0;
-        while (*p != '\0' && *p != '/' && pi < (int)sizeof(port_buf) - 1) {
+        while (*p >= '0' && *p <= '9' && pi < (int)sizeof(port_buf) - 1) {
             port_buf[pi++] = *p++;
         }
         port_buf[pi] = '\0';
-        int parsed = parse_uint_br(port_buf);
+        int parsed = br_parse_uint(port_buf);
         if (parsed <= 0 || parsed > 65535) return false;
         port = parsed;
     }
     *port_out = port;
 
-    k_strlcpy(path_out, (*p == '\0') ? "/" : p, path_out_size);
-    if (is_https_out) *is_https_out = is_https;
+    if (*p == '\0') {
+        k_strlcpy(path_out, "/", path_cap);
+    } else if (*p == '?') {
+        k_strlcpy(path_out, "/", path_cap);
+        k_strlcat(path_out, p, path_cap);
+    } else if (*p == '#') {
+        k_strlcpy(path_out, "/", path_cap);
+    } else if (*p == '/') {
+        k_strlcpy(path_out, p, path_cap);
+    } else {
+        k_strlcpy(path_out, "/", path_cap);
+        k_strlcat(path_out, p, path_cap);
+    }
+    br_strip_fragment(path_out);
+    if (path_out[0] == '\0') k_strlcpy(path_out, "/", path_cap);
+
+    if (https_out) *https_out = is_https;
     return true;
 }
 
-/* href/src'yi (mutlak/gorece) su anki host+port'a gore tam bir "adres
- * cubugu" dizesine cevirir. MVP basitlestirmesi: gorece (relative,
- * bassiz-egik-cizgisiz) yollar her zaman KOKE (root) gore cozulur, mevcut
- * dizine gore degil -- gercek bir URL kutuphanesi kadar dogru degil ama
- * cogu basit sayfada isini gorur. */
-static void resolve_url(const char *href, char *out, size_t out_size) {
-    if (k_strncmp(href, "http://", 7) == 0) {
-        k_strlcpy(out, href + 7, out_size);
-        return;
+static void br_build_host_header(const char *host, int port, bool is_https,
+                                 char *out, size_t cap) {
+    k_strlcpy(out, host ? host : "", cap);
+    int def_port = is_https ? 443 : 80;
+    if (port > 0 && port != def_port) {
+        char pb[12];
+        br_u32_to_str((uint32_t)port, pb);
+        k_strlcat(out, ":", cap);
+        k_strlcat(out, pb, cap);
     }
-    if (k_strncmp(href, "https://", 8) == 0) {
-        k_strlcpy(out, href, out_size);
-        return;
-    }
-    /* protokol-goreceli "//host/yol" -- "/" kontrolunden ONCE olmali,
-     * yoksa asla tetiklenmez (eskiden boyle bir sira hatasi vardi). */
-    if (href[0] == '/' && href[1] == '/') {
-        k_strlcpy(out, (g_browser.current_is_https ? "https://" : ""), out_size);
-        k_strlcat(out, href + 2, out_size);
-        return;
-    }
-    if (href[0] == '/') {
-        k_strlcpy(out, (g_browser.current_is_https ? "https://" : ""), out_size);
-        k_strlcat(out, g_browser.current_host, out_size);
-        {
-            int default_port = g_browser.current_is_https ? 443 : 80;
-            if (g_browser.current_port != default_port) {
-                char portbuf[8];
-                u32_to_str_br((uint32_t)g_browser.current_port, portbuf);
-                k_strlcat(out, ":", out_size);
-                k_strlcat(out, portbuf, out_size);
+}
+
+/* Kullanici girdisini (adres cubugu / link) mutlak http(s) URL'ye cevirir.
+ * Fragment (#...) atilir; desteklenmeyen semalar reddedilir. */
+static bool br_normalize_address(const char *input, char *out, size_t cap) {
+    if (!input || cap == 0) return false;
+    char raw[KB_ADDR_MAX + 32];
+    int n = 0;
+    const char *p = input;
+    while (*p && (unsigned char)*p <= ' ') p++;
+    while (*p && n < (int)sizeof(raw) - 1) raw[n++] = *p++;
+    while (n > 0 && (unsigned char)raw[n - 1] <= ' ') n--;
+    raw[n] = '\0';
+    if (n == 0) return false;
+
+    char tmp[KB_ADDR_MAX + 32];
+    if (br_prefix_ci(raw, "https://")) {
+        k_strlcpy(tmp, "https://", sizeof(tmp));
+        k_strlcat(tmp, raw + 8, sizeof(tmp));
+    } else if (br_prefix_ci(raw, "http://")) {
+        k_strlcpy(tmp, "http://", sizeof(tmp));
+        k_strlcat(tmp, raw + 7, sizeof(tmp));
+    } else if (raw[0] == '/' && raw[1] == '/') {
+        k_strlcpy(tmp, "http:", sizeof(tmp));
+        k_strlcat(tmp, raw, sizeof(tmp));
+    } else {
+        /* "ftp://" gibi acik bir sema varsa kabul etme. */
+        const char *sep = NULL;
+        for (int i = 0; raw[i] && i < 16; i++) {
+            if (raw[i] == ':' && raw[i + 1] == '/' && raw[i + 2] == '/') {
+                sep = raw + i;
+                break;
             }
         }
-        k_strlcat(out, href, out_size);
-        return;
-    }
-    /* diger her sey: koke gore goreceli varsayilir */
-    k_strlcpy(out, (g_browser.current_is_https ? "https://" : ""), out_size);
-    k_strlcat(out, g_browser.current_host, out_size);
-    if (g_browser.current_port != (g_browser.current_is_https ? 443 : 80)) {
-        char portbuf[8];
-        u32_to_str_br((uint32_t)g_browser.current_port, portbuf);
-        k_strlcat(out, ":", out_size);
-        k_strlcat(out, portbuf, out_size);
-    }
-    k_strlcat(out, "/", out_size);
-    k_strlcat(out, href, out_size);
-}
-
-/* ===================== Gecmis (History) ===================== */
-
-static void history_push(const char *addr) {
-    /* Su anki konumdan sonrasini (Ileri gecmisini) at, yeni girisi ekle */
-    g_browser.history_count = g_browser.history_pos + 1;
-    if (g_browser.history_count >= BR_HISTORY_MAX) {
-        /* Tampon dolduysa en eskiyi at (basit kaydirma) */
-        for (int i = 1; i < BR_HISTORY_MAX; i++) {
-            k_strlcpy(g_browser.history[i - 1], g_browser.history[i], BR_ADDR_MAX);
+        if (sep) return false;
+        if (br_prefix_ci(raw, "mailto:") || br_prefix_ci(raw, "javascript:") ||
+            br_prefix_ci(raw, "data:") || br_prefix_ci(raw, "tel:")) {
+            return false;
         }
-        g_browser.history_count = BR_HISTORY_MAX - 1;
-        g_browser.history_pos = g_browser.history_count - 1;
-    }
-    k_strlcpy(g_browser.history[g_browser.history_count], addr, BR_ADDR_MAX);
-    g_browser.history_count++;
-    g_browser.history_pos = g_browser.history_count - 1;
-}
-
-static void kbrowser_fetch(void); /* ileri bildirim */
-
-static void history_go(int delta) {
-    int new_pos = g_browser.history_pos + delta;
-    if (new_pos < 0 || new_pos >= g_browser.history_count) return;
-    g_browser.history_pos = new_pos;
-    k_strlcpy(g_browser.addr_buf, g_browser.history[new_pos], BR_ADDR_MAX);
-    g_browser.addr_len = (int)k_strlen(g_browser.addr_buf);
-    g_browser.redirect_count = 0;
-    kbrowser_fetch();
-}
-
-/* ===================== Minimal HTML -> Metin (linkler + resimler dahil) ===================== */
-
-/* rel="icon" / "shortcut icon" / "apple-touch-icon" -- hepsini "icon"
- * alt dizesini buyuk/kucuk harf duyarsiz arayarak yakalar. */
-static bool ci_contains_icon(const char *s) {
-    size_t len = k_strlen(s);
-    for (size_t i = 0; i + 4 <= len; i++) {
-        bool match = true;
-        static const char needle[4] = {'i', 'c', 'o', 'n'};
-        for (int j = 0; j < 4; j++) {
-            char a = s[i + j];
-            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-            if (a != needle[j]) { match = false; break; }
-        }
-        if (match) return true;
-    }
-    return false;
-}
-
-static bool tag_is_closing(const char *tag) { return tag[0] == '/'; }
-
-static bool tag_name_is(const char *tag, const char *name) {
-    int i = tag_is_closing(tag) ? 1 : 0;
-    int j = 0;
-    while (name[j] != '\0') {
-        char a = tag[i + j];
-        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-        if (a != name[j]) return false;
-        j++;
-    }
-    char after = tag[i + j];
-    return after == '\0' || after == ' ' || after == '>' || after == '/';
-}
-
-/* tag_buf icinden bir ozniteligin (attr="deger") degerini cikarir. */
-static bool extract_attr(const char *tag_buf, const char *attr_name, char *out, size_t out_size) {
-    size_t name_len = k_strlen(attr_name);
-    const char *p = tag_buf;
-
-    while (*p != '\0') {
-        while (*p == ' ') p++;
-        if (k_strncmp(p, attr_name, name_len) == 0 && p[name_len] == '=') {
-            p += name_len + 1;
-            char quote = '\0';
-            if (*p == '"' || *p == '\'') { quote = *p; p++; }
-            size_t oi = 0;
-            while (*p != '\0' && (quote ? (*p != quote) : (*p != ' ' && *p != '>')) && oi < out_size - 1) {
-                out[oi++] = *p++;
-            }
-            out[oi] = '\0';
-            return oi > 0;
-        }
-        while (*p != '\0' && *p != ' ') p++;
-    }
-    return false;
-}
-
-static void br_push_line(kbrowser_state_t *br, char *cur_line, uint8_t *cur_link_ids, int *cur_len,
-                          uint8_t active_link_id) {
-    if (*cur_len <= 0) return;
-    cur_line[*cur_len] = '\0';
-    if (br->line_count < BR_LINE_COUNT) {
-        k_strlcpy(br->lines[br->line_count], cur_line, BR_COLS);
-        k_memcpy(br->line_link_id[br->line_count], cur_link_ids, (size_t)(*cur_len));
-        for (int i = *cur_len; i < BR_COLS; i++) br->line_link_id[br->line_count][i] = 0;
-        br->line_image_id[br->line_count] = -1;
-        br->line_count++;
-    }
-    (void)active_link_id;
-    *cur_len = 0;
-}
-
-static void html_to_lines(kbrowser_state_t *br, const char *body) {
-    br->line_count = 0;
-    br->link_count = 0;
-    br->image_count = 0;
-    br->page_title[0] = '\0';
-
-    char cur_line[BR_COLS];
-    uint8_t cur_link_ids[BR_COLS];
-    int cur_len = 0;
-
-    bool in_tag = false;
-    char tag_buf[256];
-    int tag_len = 0;
-
-    char skip_tag[16];
-    skip_tag[0] = '\0';
-
-    bool in_title = false;
-    int title_len = 0;
-
-    uint8_t current_link_id = 0; /* 0 = su an bir <a> icinde degiliz */
-    bool in_ordered_list = false;
-    int  list_item_counter = 0;
-    bool in_blockquote = false;
-
-    for (const char *p = body; *p != '\0'; p++) {
-        char c = *p;
-
-        if (c == '<') {
-            in_tag = true;
-            tag_len = 0;
-            continue;
-        }
-
-        if (in_tag) {
-            if (c == '>') {
-                in_tag = false;
-                if (tag_len >= (int)sizeof(tag_buf)) tag_len = (int)sizeof(tag_buf) - 1;
-                tag_buf[tag_len] = '\0';
-
-                if (skip_tag[0] != '\0') {
-                    if (tag_is_closing(tag_buf) && tag_name_is(tag_buf, skip_tag)) skip_tag[0] = '\0';
-                    continue;
-                }
-
-                if (!tag_is_closing(tag_buf) &&
-                    (tag_name_is(tag_buf, "script") || tag_name_is(tag_buf, "style"))) {
-                    k_strlcpy(skip_tag, tag_name_is(tag_buf, "script") ? "script" : "style", sizeof(skip_tag));
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "title")) {
-                    if (!tag_is_closing(tag_buf)) { in_title = true; title_len = 0; }
-                    else { in_title = false; br->page_title[title_len] = '\0'; }
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "link") && !tag_is_closing(tag_buf)) {
-                    char rel[24];
-                    char href[BR_MAX_URL];
-                    if (extract_attr(tag_buf, "rel", rel, sizeof(rel)) && ci_contains_icon(rel) &&
-                        extract_attr(tag_buf, "href", href, sizeof(href))) {
-                        resolve_url(href, br->favicon_url, BR_MAX_URL);
-                    }
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "a")) {
-                    if (!tag_is_closing(tag_buf)) {
-                        char href[BR_MAX_URL];
-                        if (extract_attr(tag_buf, "href", href, sizeof(href)) &&
-                            br->link_count < BR_MAX_LINKS) {
-                            k_strlcpy(br->links[br->link_count].href, href, BR_MAX_URL);
-                            br->link_count++;
-                            current_link_id = (uint8_t)br->link_count; /* 1-index */
-                        }
-                    } else {
-                        current_link_id = 0;
-                    }
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "img")) {
-                    char src[BR_MAX_URL];
-                    if (extract_attr(tag_buf, "src", src, sizeof(src)) &&
-                        br->image_count < BR_MAX_IMAGES) {
-                        br_push_line(br, cur_line, cur_link_ids, &cur_len, current_link_id);
-                        resolve_url(src, br->images[br->image_count].url, BR_MAX_URL);
-                        br->images[br->image_count].requested = false;
-                        br->images[br->image_count].loaded = false;
-                        if (br->line_count < BR_LINE_COUNT) {
-                            br->lines[br->line_count][0] = '\0';
-                            br->line_image_id[br->line_count] = (int8_t)br->image_count;
-                            br->line_count++;
-                        }
-                        br->image_count++;
-                    }
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "ul")) {
-                    br_push_line(br, cur_line, cur_link_ids, &cur_len, current_link_id);
-                    if (!tag_is_closing(tag_buf)) { in_ordered_list = false; list_item_counter = 0; }
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "ol")) {
-                    br_push_line(br, cur_line, cur_link_ids, &cur_len, current_link_id);
-                    if (!tag_is_closing(tag_buf)) { in_ordered_list = true; list_item_counter = 0; }
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "li")) {
-                    br_push_line(br, cur_line, cur_link_ids, &cur_len, current_link_id);
-                    if (!tag_is_closing(tag_buf)) {
-                        char prefix[8];
-                        int pn = 0;
-                        if (in_ordered_list) {
-                            list_item_counter++;
-                            int n = list_item_counter;
-                            if (n >= 10) prefix[pn++] = (char)('0' + (n / 10) % 10);
-                            prefix[pn++] = (char)('0' + n % 10);
-                            prefix[pn++] = '.';
-                            prefix[pn++] = ' ';
-                        } else {
-                            prefix[pn++] = '-';
-                            prefix[pn++] = ' ';
-                        }
-                        for (int pi = 0; pi < pn && cur_len < BR_COLS - 1; pi++) {
-                            cur_line[cur_len] = prefix[pi];
-                            cur_link_ids[cur_len] = 0;
-                            cur_len++;
-                        }
-                    }
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "hr")) {
-                    br_push_line(br, cur_line, cur_link_ids, &cur_len, current_link_id);
-                    if (br->line_count < BR_LINE_COUNT) {
-                        char *dst = br->lines[br->line_count];
-                        int n = BR_COLS - 1;
-                        for (int k = 0; k < n; k++) dst[k] = '-';
-                        dst[n] = '\0';
-                        for (int k = 0; k < BR_COLS; k++) br->line_link_id[br->line_count][k] = 0;
-                        br->line_image_id[br->line_count] = -1;
-                        br->line_count++;
-                    }
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "blockquote")) {
-                    br_push_line(br, cur_line, cur_link_ids, &cur_len, current_link_id);
-                    in_blockquote = !tag_is_closing(tag_buf);
-                    continue;
-                }
-
-                if (tag_name_is(tag_buf, "br")    || tag_name_is(tag_buf, "p")  ||
-                    tag_name_is(tag_buf, "div")   ||
-                    tag_name_is(tag_buf, "tr")    ||
-                    tag_name_is(tag_buf, "h1") || tag_name_is(tag_buf, "h2") ||
-                    tag_name_is(tag_buf, "h3") || tag_name_is(tag_buf, "h4")) {
-                    br_push_line(br, cur_line, cur_link_ids, &cur_len, current_link_id);
-                }
-            } else if (tag_len < (int)sizeof(tag_buf) - 1) {
-                tag_buf[tag_len++] = c;
-            }
-            continue;
-        }
-
-        if (skip_tag[0] != '\0') continue;
-
-        if (c == '&') {
-            if (k_strncmp(p, "&nbsp;", 6) == 0)      { c = ' '; p += 5; }
-            else if (k_strncmp(p, "&amp;", 5) == 0)  { c = '&'; p += 4; }
-            else if (k_strncmp(p, "&lt;", 4) == 0)   { c = '<'; p += 3; }
-            else if (k_strncmp(p, "&gt;", 4) == 0)   { c = '>'; p += 3; }
-            else if (k_strncmp(p, "&quot;", 6) == 0) { c = '"'; p += 5; }
-        }
-
-        if (in_title) {
-            if (title_len < BR_MAX_TITLE - 1 && c != '\n' && c != '\r' && c != '\t') {
-                br->page_title[title_len++] = c;
-            }
-            continue;
-        }
-
-        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
-        if (c == ' ' && (cur_len == 0 || cur_line[cur_len - 1] == ' ')) continue;
-
-        if (in_blockquote && cur_len == 0 && BR_COLS > 3) {
-            cur_line[cur_len] = '>'; cur_link_ids[cur_len] = 0; cur_len++;
-            cur_line[cur_len] = ' '; cur_link_ids[cur_len] = 0; cur_len++;
-        }
-
-        if (cur_len >= BR_COLS - 1) br_push_line(br, cur_line, cur_link_ids, &cur_len, current_link_id);
-        cur_line[cur_len] = c;
-        cur_link_ids[cur_len] = current_link_id;
-        cur_len++;
+        k_strlcpy(tmp, "http://", sizeof(tmp));
+        k_strlcat(tmp, raw, sizeof(tmp));
     }
 
-    br_push_line(br, cur_line, cur_link_ids, &cur_len, current_link_id);
+    br_strip_fragment(tmp);
+    /* Sema sonrasi bos ise gecersiz. */
+    const char *auth = tmp;
+    if (br_prefix_ci(auth, "https://")) auth += 8;
+    else if (br_prefix_ci(auth, "http://")) auth += 7;
+    if (auth[0] == '\0') return false;
+
+    if (k_strlen(tmp) >= cap) k_strlcpy(out, tmp, cap);
+    else k_strlcpy(out, tmp, cap);
+    return out[0] != '\0';
 }
 
-/* ===================== Ham HTTP GET (sayfa + resimler icin ortak) ===================== */
+/* =====================================================================
+ * HTTP GET (HTTP/1.1 + Host + User-Agent + Accept + gzip/deflate)
+ * ===================================================================== */
 
-static int http_get_raw(const uint8_t ip_bytes[4], int port, const char *path,
-                         const char *host_header, uint8_t *out_buf, size_t out_buf_size) {
+static int br_http_get_raw(const uint8_t ip_bytes[4], int port, const char *path,
+                           const char *host_header, uint8_t *out_buf, size_t out_buf_size) {
+    if (!out_buf || out_buf_size < 2) return -1;
     int sock = k_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock < 0) return -1;
 
     struct sockaddr_in dest_addr;
+    k_memset(&dest_addr, 0, sizeof(dest_addr));
     dest_addr.sin_family = AF_INET;
     dest_addr.sin_port = (uint16_t)(((port & 0xFF) << 8) | ((port >> 8) & 0xFF));
     dest_addr.sin_addr.s_addr = ((uint32_t)ip_bytes[0]) |
-                                 ((uint32_t)ip_bytes[1] << 8)  |
-                                 ((uint32_t)ip_bytes[2] << 16) |
-                                 ((uint32_t)ip_bytes[3] << 24);
+                                ((uint32_t)ip_bytes[1] << 8)  |
+                                ((uint32_t)ip_bytes[2] << 16) |
+                                ((uint32_t)ip_bytes[3] << 24);
 
     if (k_connect(sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr)) != 0) {
         k_close_socket(sock);
         return -1;
     }
 
-    char request[256];
-    k_strlcpy(request, "GET ", sizeof(request));
-    k_strlcat(request, path, sizeof(request));
-    k_strlcat(request, " HTTP/1.0\r\nHost: ", sizeof(request));
-    k_strlcat(request, host_header, sizeof(request));
-    k_strlcat(request, "\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n", sizeof(request));
+    char request[BR_REQUEST_MAX];
+    request[0] = '\0';
+    k_strlcat(request, "GET ", sizeof(request));
+    k_strlcat(request, path ? path : "/", sizeof(request));
+    k_strlcat(request, " HTTP/1.1\r\nHost: ", sizeof(request));
+    k_strlcat(request, host_header ? host_header : "", sizeof(request));
+    k_strlcat(request, "\r\nUser-Agent: KayaOS-Browser/2.0\r\n", sizeof(request));
+    k_strlcat(request, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,"
+                       "image/avif,image/webp,image/apng,image/*,*/*;q=0.8\r\n",
+              sizeof(request));
+    k_strlcat(request, "Accept-Encoding: gzip, deflate\r\n"
+                       "Connection: close\r\n\r\n", sizeof(request));
 
     k_send(sock, request, k_strlen(request), 0);
 
     int total = 0;
     int empty_tries = 0;
     for (int tries = 0; tries < 500; tries++) {
+        if ((size_t)total >= out_buf_size - 1) break;
         int n = k_recv(sock, out_buf + total, out_buf_size - 1 - (size_t)total, 0);
         if (n > 0) {
             total += n;
@@ -574,54 +377,59 @@ static int http_get_raw(const uint8_t ip_bytes[4], int port, const char *path,
     return total;
 }
 
-/* HTTP yanit tamponundan govdeyi (basliklardan sonrasi) bulup dondurur. */
-static uint8_t* http_find_body(uint8_t *raw, int total, int *out_body_len) {
-    for (int i = 0; i + 3 < total; i++) {
-        if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
-            *out_body_len = total - (i + 4);
-            return raw + i + 4;
-        }
-    }
-    *out_body_len = 0;
-    return raw;
-}
+/* =====================================================================
+ * HTTP YANIT AYRISTIRMA + CHUNKED + GZIP/DEFLATE
+ * ===================================================================== */
 
-/* "HTTP/1.x NNN ..." durum satirindan 3 haneli kodu okur, hata varsa -1. */
-static int http_parse_status_code(const uint8_t *raw, int total) {
+static int br_parse_status_code(const uint8_t *raw, int total) {
     int i = 0;
-    while (i < total && raw[i] != ' ') i++;
+    while (i < total && raw[i] != ' ' && raw[i] != '\r' && raw[i] != '\n') i++;
+    if (i >= total || raw[i] != ' ') return -1;
     i++;
+    while (i < total && raw[i] == ' ') i++;
     if (i + 3 > total) return -1;
-    if (raw[i] < '0' || raw[i] > '9') return -1;
+    if (raw[i] < '0' || raw[i] > '9' || raw[i + 1] < '0' || raw[i + 1] > '9' ||
+        raw[i + 2] < '0' || raw[i + 2] > '9') return -1;
     return (raw[i] - '0') * 100 + (raw[i + 1] - '0') * 10 + (raw[i + 2] - '0');
 }
 
-/* Basliklar bolgesinde (header_len bayt) verilen ismi (buyuk/kucuk harf
- * duyarsiz) arar, degerini out'a yazar. */
-static bool http_find_header(const uint8_t *raw, int header_len, const char *name, char *out, size_t out_size) {
+static int br_find_header_end(const uint8_t *raw, int total) {
+    for (int i = 0; i + 3 < total; i++) {
+        if (raw[i] == '\r' && raw[i + 1] == '\n' &&
+            raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+            return i + 4;
+        }
+    }
+    return -1;
+}
+
+/* header_len: basliklar bolgesinin uzunlugu ("\r\n\r\n" haric). */
+static bool br_find_header(const uint8_t *raw, int header_len, const char *name,
+                           char *out, size_t out_size) {
+    if (!raw || !out || out_size == 0) return false;
     size_t name_len = k_strlen(name);
     int i = 0;
     while (i < header_len) {
         int line_start = i;
         while (i < header_len && raw[i] != '\r' && raw[i] != '\n') i++;
         int line_len = i - line_start;
-
         if (line_len > (int)name_len) {
             bool match = true;
             for (size_t k = 0; k < name_len; k++) {
-                char a = (char)raw[line_start + k];
-                char b = name[k];
-                if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-                if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
-                if (a != b) { match = false; break; }
+                if (br_low((char)raw[line_start + (int)k]) != br_low(name[k])) {
+                    match = false;
+                    break;
+                }
             }
             if (match) {
-                int val_start = line_start + (int)name_len;
-                while (val_start < i && raw[val_start] == ' ') val_start++;
-                int val_len = i - val_start;
-                if (val_len >= (int)out_size) val_len = (int)out_size - 1;
-                if (val_len > 0) k_memcpy(out, raw + val_start, (size_t)val_len);
-                out[val_len > 0 ? val_len : 0] = '\0';
+                int vs = line_start + (int)name_len;
+                while (vs < i && (raw[vs] == ' ' || raw[vs] == '\t')) vs++;
+                int ve = i;
+                while (ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t')) ve--;
+                int vl = ve - vs;
+                if (vl >= (int)out_size) vl = (int)out_size - 1;
+                if (vl > 0) k_memcpy(out, raw + vs, (size_t)vl);
+                out[vl > 0 ? vl : 0] = '\0';
                 return true;
             }
         }
@@ -630,613 +438,820 @@ static bool http_find_header(const uint8_t *raw, int header_len, const char *nam
     return false;
 }
 
-/* ===================== Gzip Icerik Cozumleme (Content-Encoding: gzip) ===================== */
-
-#define BR_GZIP_OUT_CAP (128 * 1024)
-
-/* Buyuk/kucuk harf duyarsiz "gzip" alt-dize kontrolu (basit, k_strstr yok). */
-static bool br_header_value_has_gzip(const char *val) {
-    size_t len = k_strlen(val);
-    for (size_t i = 0; i + 4 <= len; i++) {
-        char c0 = val[i], c1 = val[i+1], c2 = val[i+2], c3 = val[i+3];
-        if (c0 >= 'A' && c0 <= 'Z') c0 = (char)(c0 - 'A' + 'a');
-        if (c1 >= 'A' && c1 <= 'Z') c1 = (char)(c1 - 'A' + 'a');
-        if (c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 - 'A' + 'a');
-        if (c3 >= 'A' && c3 <= 'Z') c3 = (char)(c3 - 'A' + 'a');
-        if (c0 == 'g' && c1 == 'z' && c2 == 'i' && c3 == 'p') return true;
-    }
-    return false;
+static int br_hex_val(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
 }
 
-/* gzip/deflate ile sikistirilmis govdeyi acar. Basarili olursa yeni
- * kmalloc'lanmis, null-sonlandirilmis bir buffer dondurur (caller kfree
- * etmeli). Basarisiz olursa NULL doner (caller ham govdeyi kullanmaya
- * devam edebilir). */
-static char *br_gzip_decompress(const uint8_t *src, int src_len) {
-    if (src_len <= 0) return NULL;
+/* Transfer-Encoding: chunked govdeyi yerinde (kuculterek) cozer. */
+static int br_dechunk_inplace(uint8_t *buf, int len) {
+    if (!buf || len <= 0) return -1;
+    int in = 0, out = 0;
+    while (in < len) {
+        int line_start = in;
+        while (in < len && buf[in] != '\r' && buf[in] != '\n') in++;
+        if (in <= line_start) return -1;
+        int hex = 0, digits = 0;
+        for (int i = line_start; i < in; i++) {
+            uint8_t c = buf[i];
+            if (c == ';' || c == ' ' || c == '\t') break;
+            int d = br_hex_val(c);
+            if (d < 0) return -1;
+            hex = hex * 16 + d;
+            digits++;
+            if (hex > 16 * 1024 * 1024) return -1;
+        }
+        if (digits == 0) return -1;
+        if (in < len && buf[in] == '\r') in++;
+        if (in < len && buf[in] == '\n') in++;
+        if (hex == 0) {
+            buf[out] = '\0';
+            return out;
+        }
+        if (in + hex > len) return -1;
+        if (out != in) k_memmove(buf + out, buf + in, (size_t)hex);
+        out += hex;
+        in += hex;
+        if (in < len && buf[in] == '\r') in++;
+        if (in < len && buf[in] == '\n') in++;
+    }
+    buf[out] = '\0';
+    return out;
+}
 
-    char *out = (char *)kmalloc(BR_GZIP_OUT_CAP);
-    if (!out) return NULL;
-
+static int br_inflate_try(const uint8_t *src, size_t src_len, uint8_t *dst,
+                          size_t dst_cap, int window_bits) {
+    if (!src || src_len == 0 || !dst || dst_cap < 2) return -1;
     z_stream strm;
     k_memset(&strm, 0, sizeof(strm));
     strm.next_in = (Bytef *)src;
     strm.avail_in = (uInt)src_len;
-    strm.next_out = (Bytef *)out;
-    strm.avail_out = (uInt)(BR_GZIP_OUT_CAP - 1);
+    strm.next_out = (Bytef *)dst;
+    strm.avail_out = (uInt)(dst_cap - 1);
+    if (inflateInit2(&strm, window_bits) != Z_OK) return -1;
 
-    /* windowBits = 15 + 32 -> zlib ve gzip basliklarini otomatik algila */
-    if (inflateInit2(&strm, 15 + 32) != Z_OK) {
-        kfree(out);
-        return NULL;
+    int ret = Z_OK;
+    while (ret == Z_OK && strm.avail_out > 0 && strm.avail_in > 0) {
+        ret = inflate(&strm, Z_NO_FLUSH);
     }
-
-    int ret = inflate(&strm, Z_FINISH);
-    size_t total_out = strm.total_out;
+    size_t total = strm.total_out;
     inflateEnd(&strm);
 
-    if (ret != Z_STREAM_END && ret != Z_OK) {
-        kfree(out);
-        return NULL;
-    }
-    if (total_out >= BR_GZIP_OUT_CAP) total_out = BR_GZIP_OUT_CAP - 1;
-
-    out[total_out] = '\0';
-    return out;
+    bool ok = (ret == Z_STREAM_END) ||
+              (total > 0 && (ret == Z_OK || ret == Z_BUF_ERROR));
+    if (!ok) return -1;
+    if (total >= dst_cap) total = dst_cap - 1;
+    dst[total] = '\0';
+    return (int)total;
 }
 
+/* URL'yi (yonlendirmeleri takip ederek) getirir. Govdeyi ya raw ya da decode
+ * tamponunda dondurur; uzunlugu out_len'e yazar. Basarisizsa NULL. */
+static const uint8_t *br_http_fetch_final(const char *start_url,
+                                          uint8_t *raw, size_t raw_cap,
+                                          uint8_t *decode, size_t decode_cap,
+                                          char *final_url, size_t final_cap,
+                                          int *out_status, int *out_len) {
+    if (!start_url || !raw || raw_cap < 2) return NULL;
+    char cur[KB_URL_MAX];
+    k_strlcpy(cur, start_url, sizeof(cur));
+    br_strip_fragment(cur);
 
-/* ===================== Resim Getirme + Cozumleme ===================== */
+    for (int hop = 0; hop <= 5; hop++) {
+        uint8_t ip_bytes[4];
+        char host[160];
+        char path[KB_URL_MAX];
+        int port = 80;
+        bool is_https = false;
+        if (!br_parse_url(cur, ip_bytes, host, sizeof(host), &port,
+                          path, sizeof(path), &is_https)) {
+            return NULL;
+        }
 
-typedef struct {
-    const uint8_t *data;
-    size_t size;
-    size_t offset;
-} png_mem_reader_t;
+        char host_hdr[192];
+        br_build_host_header(host, port, is_https, host_hdr, sizeof(host_hdr));
+        int total;
+        if (is_https) {
+            /* TLS SNI/sertifika dogrulamasi icin port'suz host gerekir. */
+            total = https_get_raw(ip_bytes, port, path, host, raw, raw_cap);
+        } else {
+            total = br_http_get_raw(ip_bytes, port, path, host_hdr, raw, raw_cap);
+        }
+        if (total <= 0) return NULL;
+        raw[total] = '\0';
 
-static void png_read_from_mem(png_structp png_ptr, png_bytep out, png_size_t count) {
-    png_mem_reader_t *r = (png_mem_reader_t *)png_get_io_ptr(png_ptr);
-    if (!r) return;
-    if (r->offset + count > r->size) count = r->size - r->offset;
-    if (count > 0) {
-        k_memcpy(out, r->data + r->offset, count);
-        r->offset += count;
+        int status = br_parse_status_code(raw, total);
+        if (status < 0) return NULL;
+        int hdr_end = br_find_header_end(raw, total);
+        if (hdr_end < 4) return NULL;
+        int hdr_len = hdr_end - 4;
+
+        if (status >= 300 && status < 400) {
+            char location[KB_ADDR_MAX];
+            if (br_find_header(raw, hdr_len, "location:", location, sizeof(location)) &&
+                location[0]) {
+                if (hop >= 5) return NULL;
+                char next[KB_URL_MAX];
+                if (!kb_url_resolve(cur, location, next, sizeof(next))) return NULL;
+                k_strlcpy(cur, next, sizeof(cur));
+                br_strip_fragment(cur);
+                continue;
+            }
+        }
+
+        char te[64];
+        char ce[64];
+        te[0] = '\0';
+        ce[0] = '\0';
+        br_find_header(raw, hdr_len, "transfer-encoding:", te, sizeof(te));
+        br_find_header(raw, hdr_len, "content-encoding:", ce, sizeof(ce));
+
+        const uint8_t *body = raw + hdr_end;
+        int body_len = total - hdr_end;
+
+        if (br_ci_contains(te, "chunked")) {
+            int dlen = br_dechunk_inplace((uint8_t *)body, body_len);
+            if (dlen >= 0) body_len = dlen;
+        }
+
+        if ((br_ci_contains(ce, "gzip") || br_ci_contains(ce, "deflate")) &&
+            body_len > 0 && decode && decode_cap > 1) {
+            int dlen = br_inflate_try(body, (size_t)body_len, decode, decode_cap, 15 + 32);
+            if (dlen < 0) {
+                /* Bazi sunucular "deflate" icin ham deflate (zlib basligi yok) yollar. */
+                dlen = br_inflate_try(body, (size_t)body_len, decode, decode_cap, -15);
+            }
+            if (dlen >= 0) {
+                body = decode;
+                body_len = dlen;
+            }
+        }
+
+        if (final_url && final_cap > 0) k_strlcpy(final_url, cur, final_cap);
+        if (out_status) *out_status = status;
+        if (out_len) *out_len = body_len;
+        return body;
     }
+    return NULL;
 }
 
-/* PNG baytlarini RGBA piksel arabellegine coder (kmalloc ile ayrilir). */
-static bool decode_png_to_rgba(const uint8_t *data, size_t size, uint32_t **out_pixels, int *out_w, int *out_h) {
-    png_mem_reader_t reader = { data, size, 0 };
+/* =====================================================================
+ * GECMIS + DURUM
+ * ===================================================================== */
 
-    png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-    if (!png_ptr) return false;
+static void br_set_status(const char *text, uint32_t color) {
+    k_strlcpy(g_browser.status, text ? text : "", sizeof(g_browser.status));
+    g_browser.status_color = color;
+}
 
-    png_infop info_ptr = png_create_info_struct(png_ptr);
-    if (!info_ptr) { png_destroy_read_struct(&png_ptr, NULL, NULL); return false; }
+static void br_history_push(const char *addr) {
+    if (!addr || !addr[0]) return;
+    int new_count = g_browser.history_pos + 1;
+    if (new_count < 0) new_count = 0;
+    if (new_count >= BR_HISTORY_MAX) {
+        for (int i = 1; i < BR_HISTORY_MAX; i++) {
+            k_strlcpy(g_browser.history[i - 1], g_browser.history[i], KB_ADDR_MAX);
+        }
+        new_count = BR_HISTORY_MAX - 1;
+    }
+    g_browser.history_count = new_count;
+    k_strlcpy(g_browser.history[g_browser.history_count], addr, KB_ADDR_MAX);
+    g_browser.history_count++;
+    g_browser.history_pos = g_browser.history_count - 1;
+}
 
-    if (setjmp(png_jmpbuf(png_ptr))) {
-        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
-        return false;
+static void br_history_update_current(const char *addr) {
+    if (!addr || !addr[0]) return;
+    if (g_browser.history_pos < 0 || g_browser.history_pos >= g_browser.history_count) {
+        br_history_push(addr);
+        return;
+    }
+    k_strlcpy(g_browser.history[g_browser.history_pos], addr, KB_ADDR_MAX);
+}
+
+/* =====================================================================
+ * YERLESIM / KAYDIRMA
+ * ===================================================================== */
+
+static void br_compute_geom(int cw, int ch, br_geom_t *g) {
+    if (!g) return;
+    k_memset(g, 0, sizeof(*g));
+    if (cw < 0) cw = 0;
+    if (ch < 0) ch = 0;
+    g->btn_w = BR_BTN_W;
+    g->btn_h = BR_BTN_H;
+    g->btn1_x = BR_MARGIN;
+    g->btn1_y = BR_MARGIN;
+    g->btn2_x = BR_MARGIN + BR_BTN_W + 4;
+
+    g->addr_x = BR_MARGIN + BR_NAV_W;
+    g->addr_y = BR_MARGIN;
+    g->addr_w = cw - BR_MARGIN * 2 - BR_NAV_W;
+    if (g->addr_w < 0) g->addr_w = 0;
+    g->addr_h = BR_ADDR_H;
+
+    g->status_x = BR_MARGIN;
+    g->status_y = BR_MARGIN + BR_ADDR_H + 6;
+    g->status_w = cw - BR_MARGIN * 2;
+    if (g->status_w < 0) g->status_w = 0;
+
+    g->content_x = BR_MARGIN;
+    g->content_top = g->status_y + BR_STATUS_H;
+    g->scroll_w = BR_SCROLL_W;
+    g->scroll_x = cw - BR_MARGIN - g->scroll_w;
+    g->content_w = g->scroll_x - BR_SCROLL_GAP - g->content_x;
+    if (g->content_w < 0) g->content_w = 0;
+    g->content_h = ch - g->content_top - BR_MARGIN;
+    if (g->content_h < 0) g->content_h = 0;
+}
+
+static void br_client_size(int *cw, int *ch) {
+    int w = 0, h = 0;
+    if (g_browser.win_id >= 0 &&
+        gui_window_content_size(g_browser.win_id, &w, &h) == 0 && w > 0 && h > 0) {
+        *cw = w;
+        *ch = h;
+        return;
+    }
+    *cw = g_browser.client_w > 0 ? g_browser.client_w : 778;
+    *ch = g_browser.client_h > 0 ? g_browser.client_h : 505;
+}
+
+static void br_clamp_scroll(void) {
+    if (!g_browser.layout_valid) {
+        g_browser.scroll_y = 0;
+        return;
+    }
+    const kb_layout_result_t *lr = kb_layout_result();
+    int ch = g_browser.content_h;
+    if (ch < 1) ch = 1;
+    int max_scroll = lr->page_height - ch;
+    if (max_scroll < 0) max_scroll = 0;
+    if (g_browser.scroll_y > max_scroll) g_browser.scroll_y = max_scroll;
+    if (g_browser.scroll_y < 0) g_browser.scroll_y = 0;
+}
+
+static void br_scroll_by(int dy) {
+    g_browser.scroll_y += dy;
+    br_clamp_scroll();
+}
+
+static void br_scroll_to(int y) {
+    g_browser.scroll_y = y;
+    br_clamp_scroll();
+}
+
+static int br_page_step(void) {
+    int ch = g_browser.content_h;
+    return ch > 80 ? ch - 40 : 120;
+}
+
+/* =====================================================================
+ * SAYFA YUKLEME
+ * ===================================================================== */
+
+static uint32_t br_color_error(void) { return graphics_rgb(230, 90, 90); }
+static uint32_t br_color_warn(void)  { return graphics_rgb(230, 185, 75); }
+static uint32_t br_color_ok(void)    { return graphics_rgb(80, 220, 120); }
+
+static void br_load(const char *url) {
+    if (!g_browser_active || !url || !url[0]) return;
+    br_set_status("Baglaniliyor...", br_color_warn());
+
+    int cw = 0, ch = 0;
+    br_client_size(&cw, &ch);
+    br_geom_t geom;
+    br_compute_geom(cw, ch, &geom);
+    int view_w = geom.content_w > 0 ? geom.content_w : 1;
+    int view_h = geom.content_h > 0 ? geom.content_h : 1;
+
+    char final_url[KB_ADDR_MAX];
+    final_url[0] = '\0';
+    int status_code = 0;
+    int body_len = 0;
+    const uint8_t *body = br_http_fetch_final(url, g_page_raw, sizeof(g_page_raw),
+                                              g_page_decode, sizeof(g_page_decode),
+                                              final_url, sizeof(final_url),
+                                              &status_code, &body_len);
+    if (!body) {
+        if (br_prefix_ci(url, "http://") || br_prefix_ci(url, "https://")) {
+            br_set_status("Baglanti hatasi ya da yanit yok", br_color_error());
+        } else {
+            br_set_status("Adres cozulumlenemedi (DNS basarisiz olabilir)", br_color_error());
+        }
+        return;
+    }
+    if (final_url[0] == '\0') k_strlcpy(final_url, url, sizeof(final_url));
+
+    /* Yeni sayfa: statik resim havuzlarini sifirla ve eski favicon'u kaldir. */
+    kb_images_reset();
+    g_browser.favicon_loaded = false;
+    g_browser.favicon_pixels = NULL;
+    g_browser.favicon_w = 0;
+    g_browser.favicon_h = 0;
+
+    kb_doc_parse(&g_kb_doc, (const char *)body, body_len, final_url, view_w);
+    g_browser.doc_valid = (g_kb_doc.root >= 0 && g_kb_doc.html >= 0 &&
+                           g_kb_doc.body >= 0 && g_kb_doc.node_count > 0);
+    if (!g_browser.doc_valid) {
+        g_browser.layout_valid = false;
+        br_set_status("HTML islenemedi", br_color_error());
+        return;
     }
 
-    png_set_read_fn(png_ptr, (void *)&reader, png_read_from_mem);
-    png_read_info(png_ptr, info_ptr);
+    /* Adres cubugu + gecmis kaydini nihai (yonlendirme sonrasi) adresle guncelle. */
+    k_strlcpy(g_browser.addr_buf, g_kb_doc.page_url, sizeof(g_browser.addr_buf));
+    g_browser.addr_len = (int)k_strlen(g_browser.addr_buf);
+    br_history_update_current(g_browser.addr_buf);
+    const char *title = g_kb_doc.title[0] ? g_kb_doc.title : g_browser.addr_buf;
+    gui_window_set_title(g_browser.win_id, title);
 
-    uint32_t width  = png_get_image_width(png_ptr, info_ptr);
-    uint32_t height = png_get_image_height(png_ptr, info_ptr);
-    png_byte color_type = png_get_color_type(png_ptr, info_ptr);
-    png_byte bit_depth  = png_get_bit_depth(png_ptr, info_ptr);
+    /* 1. gecis: gorunur resim listesini ve baglantilari kesfet. */
+    g_browser.layout_valid = kb_layout_page(&g_kb_doc, view_w, view_h);
+    g_browser.layout_w = view_w;
+    g_browser.layout_h = view_h;
+    g_browser.content_h = view_h;
+    g_browser.scroll_y = 0;
 
-    if (bit_depth == 16) png_set_strip_16(png_ptr);
-    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png_ptr);
-    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png_ptr);
-    if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png_ptr);
-    if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_PALETTE) {
-        png_set_add_alpha(png_ptr, 0xFF, PNG_FILLER_AFTER);
-    }
-    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
-        png_set_gray_to_rgb(png_ptr);
-    }
-
-    png_read_update_info(png_ptr, info_ptr);
-
-    size_t row_bytes = png_get_rowbytes(png_ptr, info_ptr);
-    uint32_t *pixels = (uint32_t *)kmalloc(width * height * sizeof(uint32_t));
-    png_bytep row_tmp = (png_bytep)kmalloc(row_bytes);
-
-    if (!pixels || !row_tmp) {
-        if (pixels) kfree(pixels);
-        if (row_tmp) kfree(row_tmp);
-        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
-        return false;
-    }
-
-    for (uint32_t y = 0; y < height; y++) {
-        png_read_row(png_ptr, row_tmp, NULL);
-        for (uint32_t x = 0; x < width; x++) {
-            png_bytep px = &(row_tmp[x * 4]);
-            pixels[y * width + x] = ((uint32_t)px[3] << 24) | ((uint32_t)px[0] << 16) |
-                                     ((uint32_t)px[1] << 8) | (uint32_t)px[2];
+    /* Resimleri sirayla getir + coz. */
+    for (int i = 0; i < g_kb_doc.image_count; i++) {
+        kb_image_t *img = &g_kb_doc.images[i];
+        if (!img->url[0]) continue;
+        int ilen = 0;
+        const uint8_t *ibody = br_http_fetch_final(img->url, g_img_raw, sizeof(g_img_raw),
+                                                   g_img_decode, sizeof(g_img_decode),
+                                                   NULL, 0, NULL, &ilen);
+        if (ibody && ilen > 0) {
+            kb_image_decode(img, ibody, (size_t)ilen, BR_IMG_MAX_W, BR_IMG_MAX_H);
         }
     }
 
-    kfree(row_tmp);
-    png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+    /* 2. gecis: cozulen resimlerle nihai display list. */
+    g_browser.layout_valid = kb_layout_page(&g_kb_doc, view_w, view_h);
+    g_browser.layout_w = view_w;
+    g_browser.layout_h = view_h;
+    g_browser.content_h = view_h;
+    br_clamp_scroll();
 
-    *out_pixels = pixels;
-    *out_w = (int)width;
-    *out_h = (int)height;
-    return true;
+    /* Favicon: <link rel=icon> varsa onu, yoksa /favicon.ico dene. */
+    {
+        char fav_url[KB_URL_MAX];
+        if (g_kb_doc.favicon_url[0]) {
+            k_strlcpy(fav_url, g_kb_doc.favicon_url, sizeof(fav_url));
+        } else {
+            kb_url_resolve(g_kb_doc.base_url, "/favicon.ico", fav_url, sizeof(fav_url));
+        }
+        int flen = 0;
+        const uint8_t *fbody = br_http_fetch_final(fav_url, g_icon_raw, sizeof(g_icon_raw),
+                                                   g_img_decode, sizeof(g_img_decode),
+                                                   NULL, 0, NULL, &flen);
+        if (fbody && flen > 0) {
+            uint32_t *fpix = NULL;
+            int fw = 0, fh = 0;
+            if (kb_favicon_decode(fbody, (size_t)flen, 32, 32, &fpix, &fw, &fh) &&
+                fpix && fw > 0 && fh > 0) {
+                g_browser.favicon_pixels = fpix;
+                g_browser.favicon_w = fw;
+                g_browser.favicon_h = fh;
+                g_browser.favicon_loaded = true;
+            }
+        }
+    }
+
+    /* Durum cubugu ozeti. */
+    int loaded = 0;
+    for (int i = 0; i < g_kb_doc.image_count; i++) {
+        if (g_kb_doc.images[i].loaded) loaded++;
+    }
+    char st[BR_STATUS_MAX];
+    st[0] = '\0';
+    if (status_code >= 400) {
+        br_str_append(st, sizeof(st), "HTTP ");
+        br_str_append_u32(st, sizeof(st), (uint32_t)status_code);
+        br_str_append(st, sizeof(st), " - ");
+    }
+    br_str_append(st, sizeof(st), "Yuklendi - ");
+    br_str_append_u32(st, sizeof(st), (uint32_t)loaded);
+    if (loaded != g_kb_doc.image_count) {
+        br_str_append(st, sizeof(st), "/");
+        br_str_append_u32(st, sizeof(st), (uint32_t)g_kb_doc.image_count);
+    }
+    br_str_append(st, sizeof(st), " resim, ");
+    br_str_append_u32(st, sizeof(st), (uint32_t)g_kb_doc.link_count);
+    br_str_append(st, sizeof(st), " baglanti");
+    br_set_status(st, status_code >= 400 ? br_color_warn() : br_color_ok());
 }
 
-static void blit_rgba(const uint32_t *src, int w, int h, int dest_x, int dest_y) {
-    uint32_t *backbuffer = graphics_get_backbuffer();
-    if (!backbuffer) return;
-    int screen_w = (int)graphics_width();
-    int screen_h = (int)graphics_height();
+static void br_navigate(const char *input) {
+    if (!g_browser_active) return;
+    char target[KB_ADDR_MAX];
+    if (!br_normalize_address(input, target, sizeof(target))) {
+        br_set_status("Gecersiz adres", br_color_error());
+        return;
+    }
 
-    for (int y = 0; y < h; y++) {
-        int py = dest_y + y;
-        if (py < 0 || py >= screen_h) continue;
-        for (int x = 0; x < w; x++) {
-            int px = dest_x + x;
-            if (px < 0 || px >= screen_w) continue;
-            uint32_t color = src[y * w + x];
-            uint8_t a = (uint8_t)(color >> 24);
-            if (a == 0) continue;
-            uint32_t *dst = &backbuffer[py * screen_w + px];
-            if (a == 255) {
-                *dst = color;
+    bool same = false;
+    if (g_browser.doc_valid && g_kb_doc.page_url[0]) {
+        char cur[KB_ADDR_MAX];
+        k_strlcpy(cur, g_kb_doc.page_url, sizeof(cur));
+        br_strip_fragment(cur);
+        same = (k_strcmp(cur, target) == 0);
+    }
+    k_strlcpy(g_browser.addr_buf, target, sizeof(g_browser.addr_buf));
+    g_browser.addr_len = (int)k_strlen(g_browser.addr_buf);
+    if (!same) br_history_push(target);
+    br_load(target);
+}
+
+static void br_history_go(int delta) {
+    if (!g_browser_active) return;
+    int np = g_browser.history_pos + delta;
+    if (np < 0 || np >= g_browser.history_count) return;
+    g_browser.history_pos = np;
+    k_strlcpy(g_browser.addr_buf, g_browser.history[np], sizeof(g_browser.addr_buf));
+    g_browser.addr_len = (int)k_strlen(g_browser.addr_buf);
+    br_load(g_browser.addr_buf);
+}
+
+static void br_reload(void) {
+    if (!g_browser_active) return;
+    char url[KB_ADDR_MAX];
+    if (g_browser.doc_valid && g_kb_doc.page_url[0]) {
+        k_strlcpy(url, g_kb_doc.page_url, sizeof(url));
+    } else if (g_browser.addr_buf[0]) {
+        k_strlcpy(url, g_browser.addr_buf, sizeof(url));
+    } else {
+        return;
+    }
+    br_load(url);
+}
+
+static void br_follow_link(const char *href) {
+    if (!href || !href[0]) return;
+    if (href[0] == '#') return; /* ayni sayfa ici baglanti: atla */
+    if (br_prefix_ci(href, "mailto:") || br_prefix_ci(href, "javascript:") ||
+        br_prefix_ci(href, "data:") || br_prefix_ci(href, "tel:")) {
+        br_set_status("Desteklenmeyen baglanti turu", br_color_warn());
+        return;
+    }
+
+    char target[KB_ADDR_MAX];
+    if (!br_normalize_address(href, target, sizeof(target))) {
+        br_set_status("Gecersiz baglanti adresi", br_color_error());
+        return;
+    }
+    br_strip_fragment(target);
+
+    if (g_browser.doc_valid && g_kb_doc.page_url[0]) {
+        char cur[KB_ADDR_MAX];
+        k_strlcpy(cur, g_kb_doc.page_url, sizeof(cur));
+        br_strip_fragment(cur);
+        if (k_strcmp(cur, target) == 0) return;
+    }
+    k_strlcpy(g_browser.addr_buf, target, sizeof(g_browser.addr_buf));
+    g_browser.addr_len = (int)k_strlen(g_browser.addr_buf);
+    br_history_push(target);
+    br_load(target);
+}
+
+/* =====================================================================
+ * CIZIM
+ * ===================================================================== */
+
+static void br_draw_button_text(const char *sym, int bx, int by, int bw, int bh,
+                                uint32_t fg, uint32_t bg) {
+    int tw = ui_text_width(sym, 13.0f);
+    if (tw < 0) tw = 0;
+    ui_draw_text(sym, bx + (bw - tw) / 2, by + 3, fg, bg, 13.0f);
+    (void)bh;
+}
+
+static void br_draw_scrollbar(int cx, int cy, const br_geom_t *g) {
+    if (!g_browser.layout_valid || g->content_h <= 0) return;
+    const kb_layout_result_t *lr = kb_layout_result();
+    int total_h = lr->page_height;
+    if (total_h <= g->content_h) return;
+
+    int tx = cx + g->scroll_x;
+    int ty = cy + g->content_top;
+    int tw = g->scroll_w;
+    int th = g->content_h;
+
+    graphics_fill_rect(tx, ty, tw, th, graphics_rgb(28, 30, 36));
+
+    int thumb_h = (int)((long long)g->content_h * g->content_h / total_h);
+    if (thumb_h < 24) thumb_h = 24;
+    if (thumb_h > th) thumb_h = th;
+    int max_scroll = total_h - g->content_h;
+    if (max_scroll < 1) max_scroll = 1;
+    int max_thumb_y = th - thumb_h;
+    if (max_thumb_y < 0) max_thumb_y = 0;
+    int thumb_y = ty + (int)((long long)g_browser.scroll_y * max_thumb_y / max_scroll);
+    graphics_draw_rounded_rect(tx, thumb_y, tw, thumb_h, 3, graphics_rgb(110, 120, 140));
+}
+
+static void br_render_ops(int clip_x, int clip_y, int clip_w, int clip_h, uint32_t page_bg) {
+    const kb_layout_result_t *lr = kb_layout_result();
+    if (!lr || !lr->ops) return;
+    int scroll = g_browser.scroll_y;
+    int clip_x1 = clip_x + clip_w;
+    int clip_y1 = clip_y + clip_h;
+
+    for (int i = 0; i < lr->op_count; i++) {
+        const kb_op_t *op = &lr->ops[i];
+        if (op->w <= 0 || op->h <= 0) continue;
+        int sx = clip_x + op->x;
+        int sy = clip_y + op->y - scroll;
+        if (sx >= clip_x1 || sx + op->w <= clip_x ||
+            sy >= clip_y1 || sy + op->h <= clip_y) {
+            continue;
+        }
+
+        if (op->kind == KB_OP_RECT) {
+            if (op->flags & KB_OPF_HAS_FILL) {
+                if (op->radius > 0) {
+                    graphics_draw_rounded_rect(sx, sy, op->w, op->h, op->radius, op->fill);
+                } else {
+                    graphics_fill_rect(sx, sy, op->w, op->h, op->fill);
+                }
+            }
+            if (op->flags & KB_OPF_BORDER) {
+                int bw = op->border_w;
+                if (bw < 1) bw = 1;
+                if (op->radius > 0) {
+                    graphics_stroke_rounded_rect(sx, sy, op->w, op->h,
+                                                 op->radius, bw, op->color, 255);
+                } else {
+                    graphics_fill_rect(sx, sy, op->w, bw, op->color);
+                    graphics_fill_rect(sx, sy + op->h - bw, op->w, bw, op->color);
+                    if (op->h > 2 * bw) {
+                        graphics_fill_rect(sx, sy + bw, bw, op->h - 2 * bw, op->color);
+                        graphics_fill_rect(sx + op->w - bw, sy + bw, bw,
+                                           op->h - 2 * bw, op->color);
+                    }
+                }
+            }
+        } else if (op->kind == KB_OP_TEXT) {
+            if (!op->text || !op->text[0]) continue;
+            uint32_t fg = op->color ? op->color : 0x202124u;
+            float fs = op->font_size;
+            if (op->flags & KB_OPF_BOLD) {
+                ui_draw_text_bold(op->text, sx, sy, fg, page_bg, fs);
+            } else if (op->flags & KB_OPF_ITALIC) {
+                ui_draw_text_italic(op->text, sx, sy, fg, page_bg, fs);
             } else {
-                uint32_t bg = *dst;
-                uint32_t rb = (((color & 0x00FF00FF) * a) + ((bg & 0x00FF00FF) * (255 - a))) >> 8;
-                uint32_t g  = (((color & 0x0000FF00) * a) + ((bg & 0x0000FF00) * (255 - a))) >> 8;
-                *dst = (color & 0xFF000000) | (rb & 0x00FF00FF) | (g & 0x0000FF00);
+                ui_draw_text(op->text, sx, sy, fg, page_bg, fs);
+            }
+            int fsi = (int)(fs + 0.5f);
+            if (fsi < 1) fsi = 1;
+            if (op->flags & KB_OPF_STRIKE) {
+                graphics_fill_rect(sx, sy + fsi / 2 + 1, op->w, 1, fg);
+            }
+            if (op->flags & KB_OPF_UNDERLINE) {
+                graphics_fill_rect(sx, sy + fsi + 1, op->w, 1, fg);
+            }
+        } else if (op->kind == KB_OP_IMAGE) {
+            if (op->image_id < 0 || op->image_id >= g_kb_doc.image_count) continue;
+            kb_image_t *img = &g_kb_doc.images[op->image_id];
+            if (!img->loaded || !img->pixels || img->width <= 0 || img->height <= 0) continue;
+            kb_blit_rgba_scaled(img->pixels, img->width, img->height,
+                                sx, sy, op->w, op->h,
+                                clip_x, clip_y, clip_w, clip_h);
+            int dx0 = sx < clip_x ? clip_x : sx;
+            int dy0 = sy < clip_y ? clip_y : sy;
+            int dx1 = sx + op->w > clip_x1 ? clip_x1 : sx + op->w;
+            int dy1 = sy + op->h > clip_y1 ? clip_y1 : sy + op->h;
+            if (dx0 < dx1 && dy0 < dy1) {
+                graphics_mark_dirty_rect(dx0, dy0, dx1 - dx0, dy1 - dy0);
             }
         }
     }
 }
 
-static bool is_png_signature(const uint8_t *data, int len) {
-    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    if (len < 8) return false;
-    for (int i = 0; i < 8; i++) if (data[i] != sig[i]) return false;
-    return true;
-}
-
-static bool is_bmp_signature(const uint8_t *data, int len) {
-    return len > 2 && data[0] == 'B' && data[1] == 'M';
-}
-
-static void fetch_one_image(int idx) {
-    br_image_t *img = &g_browser.images[idx];
-    img->requested = true;
-
-    uint8_t ip_bytes[4];
-    int port = 80;
-    char host[64];
-    char path[128];
-    bool is_https = false;
-
-    if (!parse_address(img->url, ip_bytes, host, sizeof(host), &port, path, sizeof(path), &is_https)) return;
-
-    static uint8_t img_raw[BR_IMG_BUF_SIZE];
-    int total = is_https
-        ? https_get_raw(ip_bytes, port, path, host, img_raw, sizeof(img_raw))
-        : http_get_raw(ip_bytes, port, path, host, img_raw, sizeof(img_raw));
-    if (total <= 0) return;
-
-    int body_len = 0;
-    uint8_t *body = http_find_body(img_raw, total, &body_len);
-    if (body_len <= 0) return;
-
-    if (is_png_signature(body, body_len)) {
-        img->is_png = true;
-        if (decode_png_to_rgba(body, (size_t)body_len, &img->rgba, &img->width, &img->height)) {
-            img->loaded = true;
-        }
-    } else if (is_bmp_signature(body, body_len)) {
-        img->is_png = false;
-        uint32_t copy_len = (uint32_t)body_len;
-        if (copy_len > sizeof(img->raw_bmp_copy)) copy_len = sizeof(img->raw_bmp_copy);
-        k_memcpy(img->raw_bmp_copy, body, copy_len);
-        img->raw_bmp_len = copy_len;
-        img->loaded = true;
-    }
-}
-
-static void fetch_all_images(void) {
-    for (int i = 0; i < g_browser.image_count; i++) {
-        if (!g_browser.images[i].requested) {
-            fetch_one_image(i);
-        }
-    }
-}
-
-/* Favicon'u getirir: <link rel="icon"> ile bulunan adres varsa onu,
- * yoksa "/favicon.ico"'yu dener. PNG ise dogrudan, .ico konteyneri ise
- * icindeki ilk gorseli (PNG veya eski stil ham DIB) cikarir. */
-static void fetch_favicon(void) {
-    char url[BR_MAX_URL];
-    if (g_browser.favicon_url[0] != '\0') {
-        k_strlcpy(url, g_browser.favicon_url, sizeof(url));
-    } else {
-        k_strlcpy(url, g_browser.current_host, sizeof(url));
-        if (g_browser.current_port != 80) {
-            char portbuf[8];
-            u32_to_str_br((uint32_t)g_browser.current_port, portbuf);
-            k_strlcat(url, ":", sizeof(url));
-            k_strlcat(url, portbuf, sizeof(url));
-        }
-        k_strlcat(url, "/favicon.ico", sizeof(url));
-    }
-
-    uint8_t ip_bytes[4];
-    int port = 80;
-    char host[64];
-    char path[128];
-    bool is_https = false;
-    if (!parse_address(url, ip_bytes, host, sizeof(host), &port, path, sizeof(path), &is_https)) return;
-
-    static uint8_t fav_raw[BR_IMG_BUF_SIZE];
-    int total = is_https
-        ? https_get_raw(ip_bytes, port, path, host, fav_raw, sizeof(fav_raw))
-        : http_get_raw(ip_bytes, port, path, host, fav_raw, sizeof(fav_raw));
-    if (total <= 0) return;
-
-    int body_len = 0;
-    uint8_t *body = http_find_body(fav_raw, total, &body_len);
-    if (body_len <= 0) return;
-
-    br_image_t *fav = &g_browser.favicon;
-
-    if (is_png_signature(body, body_len)) {
-        if (decode_png_to_rgba(body, (size_t)body_len, &fav->rgba, &fav->width, &fav->height)) {
-            fav->is_png = true;
-            fav->loaded = true;
-        }
-        return;
-    }
-
-    /* .ico konteyneri: ICONDIR (6 bayt) + ICONDIRENTRY dizisi (16 bayt/adet) */
-    if (body_len < 6 + 16) return;
-    uint16_t count = (uint16_t)(body[4] | (body[5] << 8));
-    if (count == 0) return;
-
-    const uint8_t *e = body + 6; /* ilk ICONDIRENTRY */
-    uint32_t img_size   = (uint32_t)(e[8]  | (e[9]  << 8) | (e[10] << 16) | (e[11] << 24));
-    uint32_t img_offset = (uint32_t)(e[12] | (e[13] << 8) | (e[14] << 16) | (e[15] << 24));
-
-    if (img_offset + img_size > (uint32_t)body_len) return;
-    const uint8_t *img_data = body + img_offset;
-
-    if (is_png_signature(img_data, (int)img_size)) {
-        if (decode_png_to_rgba(img_data, img_size, &fav->rgba, &fav->width, &fav->height)) {
-            fav->is_png = true;
-            fav->loaded = true;
-        }
-    } else if (img_size + 14 <= sizeof(fav->raw_bmp_copy)) {
-        /* Eski stil .ico: BITMAPINFOHEADER + piksel verisi var ama
-         * BITMAPFILEHEADER (14 bayt) yok -- bmp_draw icin sahte bir tane
-         * ekliyoruz. NOT: ICO'daki DIB yuksekligi genelde AND maskesi
-         * icin 2 katidir; bu basit donusum bunu hesaba katmiyor, bu
-         * yuzden bazi eski-stil ikonlar hafif bozuk gorunebilir -- modern
-         * PNG tabanli favicon'larda bu sorun yok. */
-        uint8_t *dst = fav->raw_bmp_copy;
-        dst[0] = 'B'; dst[1] = 'M';
-        uint32_t filesize = img_size + 14;
-        dst[2] = (uint8_t)(filesize); dst[3] = (uint8_t)(filesize >> 8);
-        dst[4] = (uint8_t)(filesize >> 16); dst[5] = (uint8_t)(filesize >> 24);
-        dst[6] = 0; dst[7] = 0; dst[8] = 0; dst[9] = 0;
-        uint32_t pixel_offset = 14 + 40;
-        dst[10] = (uint8_t)(pixel_offset); dst[11] = (uint8_t)(pixel_offset >> 8);
-        dst[12] = (uint8_t)(pixel_offset >> 16); dst[13] = (uint8_t)(pixel_offset >> 24);
-        k_memcpy(dst + 14, img_data, img_size);
-        fav->raw_bmp_len = img_size + 14;
-        fav->is_png = false;
-        fav->loaded = true;
-    }
-}
-
-/* ===================== Sayfa Getirme ===================== */
-
-static char g_raw_response[BR_RAW_BUF_SIZE];
-
-static void kbrowser_fetch(void) {
-    uint8_t ip_bytes[4];
-    int port = 80;
-    char host[64];
-    char path[128];
-
-    g_browser.status_color = graphics_rgb(220, 200, 80);
-    k_strlcpy(g_browser.status, "Baglaniliyor...", sizeof(g_browser.status));
-
-    /* Onceki sayfanin resim belleklerini serbest birak */
-    for (int i = 0; i < g_browser.image_count; i++) {
-        if (g_browser.images[i].rgba != NULL) {
-            kfree(g_browser.images[i].rgba);
-            g_browser.images[i].rgba = NULL;
-        }
-    }
-    if (g_browser.favicon.rgba != NULL) {
-        kfree(g_browser.favicon.rgba);
-        g_browser.favicon.rgba = NULL;
-    }
-    k_memset(&g_browser.favicon, 0, sizeof(g_browser.favicon));
-    g_browser.favicon_url[0] = '\0';
-
-    bool is_https = false;
-    if (!parse_address(g_browser.addr_buf, ip_bytes, host, sizeof(host), &port, path, sizeof(path), &is_https)) {
-        g_browser.status_color = graphics_rgb(220, 80, 80);
-        k_strlcpy(g_browser.status, "Adres cozumlenemedi (gecersiz adres ya da DNS basarisiz)", sizeof(g_browser.status));
-        return;
-    }
-
-    k_strlcpy(g_browser.current_host, host, sizeof(g_browser.current_host));
-    g_browser.current_port = port;
-    g_browser.current_is_https = is_https;
-
-    int total = is_https
-        ? https_get_raw(ip_bytes, port, path, host, (uint8_t *)g_raw_response, sizeof(g_raw_response))
-        : http_get_raw(ip_bytes, port, path, host, (uint8_t *)g_raw_response, sizeof(g_raw_response));
-    if (total <= 0) {
-        g_browser.status_color = graphics_rgb(220, 80, 80);
-        k_strlcpy(g_browser.status, "Baglanti hatasi ya da yanit yok", sizeof(g_browser.status));
-        return;
-    }
-
-    /* HTTP yonlendirme (3xx + Location) takibi */
-    int status_code = http_parse_status_code((const uint8_t *)g_raw_response, total);
-    if (status_code >= 300 && status_code < 400) {
-        int body_len_tmp = 0;
-        uint8_t *body_tmp = http_find_body((uint8_t *)g_raw_response, total, &body_len_tmp);
-        int header_len = (int)((uint8_t *)body_tmp - (uint8_t *)g_raw_response) - 4;
-        if (header_len < 0) header_len = total;
-
-        char location[BR_MAX_URL];
-        if (g_browser.redirect_count < 5 &&
-            http_find_header((const uint8_t *)g_raw_response, header_len, "location:", location, sizeof(location))) {
-
-            char resolved[BR_MAX_URL];
-            resolve_url(location, resolved, sizeof(resolved));
-
-            g_browser.redirect_count++;
-            k_strlcpy(g_browser.addr_buf, resolved, sizeof(g_browser.addr_buf));
-            g_browser.addr_len = (int)k_strlen(g_browser.addr_buf);
-            kbrowser_fetch(); /* yonlendirme zincirini takip et (max 5) */
-            return;
-        }
-        if (g_browser.redirect_count >= 5) {
-            g_browser.status_color = graphics_rgb(220, 80, 80);
-            k_strlcpy(g_browser.status, "Cok fazla yonlendirme (dongu olabilir)", sizeof(g_browser.status));
-            return;
-        }
-    }
-
-    int body_len = 0;
-    uint8_t *body = http_find_body((uint8_t *)g_raw_response, total, &body_len);
-
-    /* Content-Encoding: gzip kontrolu ve gerekiyorsa cozme */
-    int header_len_ce = (int)((uint8_t *)body - (uint8_t *)g_raw_response) - 4;
-    if (header_len_ce < 0) header_len_ce = total;
-
-    char content_encoding[32];
-    char *decompressed_body = NULL;
-    if (http_find_header((const uint8_t *)g_raw_response, header_len_ce,
-                          "content-encoding:", content_encoding, sizeof(content_encoding)) &&
-        br_header_value_has_gzip(content_encoding)) {
-        decompressed_body = br_gzip_decompress(body, body_len);
-    }
-
-    html_to_lines(&g_browser, decompressed_body != NULL ? decompressed_body : (const char *)body);
-
-    if (decompressed_body != NULL) {
-        kfree(decompressed_body);
-    }
-
-    g_browser.scroll_offset = 0;
-
-    if (g_browser.page_title[0] != '\0') {
-        gui_window_set_title(g_browser.win_id, g_browser.page_title);
-    } else {
-        gui_window_set_title(g_browser.win_id, g_browser.addr_buf);
-    }
-
-    char numbuf[12];
-    u32_to_str_br((uint32_t)g_browser.line_count, numbuf);
-    g_browser.status_color = graphics_rgb(80, 220, 120);
-    k_strlcpy(g_browser.status, numbuf, sizeof(g_browser.status));
-    k_strlcat(g_browser.status, " satir yuklendi", sizeof(g_browser.status));
-
-    fetch_all_images();
-    fetch_favicon();
-}
-
-static void kbrowser_navigate(const char *new_addr) {
-    k_strlcpy(g_browser.addr_buf, new_addr, sizeof(g_browser.addr_buf));
-    g_browser.addr_len = (int)k_strlen(g_browser.addr_buf);
-    history_push(g_browser.addr_buf);
-    g_browser.redirect_count = 0;
-    kbrowser_fetch();
-}
-
-/* ===================== GUI: Cizim ===================== */
-
-#define BR_NAV_BTN_W 20
-#define BR_NAV_BTN_H 20
-
 void kbrowser_draw_cb(gui_window_t *win, int cx, int cy, int cw, int ch) {
     (void)win;
+    g_browser.client_w = cw;
+    g_browser.client_h = ch;
+
+    br_geom_t g;
+    br_compute_geom(cw, ch, &g);
+    g_browser.content_h = g.content_h;
+
+    int view_w = g.content_w > 0 ? g.content_w : 1;
+    int view_h = g.content_h > 0 ? g.content_h : 1;
+    if (g_browser.doc_valid &&
+        (!g_browser.layout_valid || g_browser.layout_w != view_w || g_browser.layout_h != view_h)) {
+        if (kb_layout_page(&g_kb_doc, view_w, view_h)) {
+            g_browser.layout_valid = true;
+            g_browser.layout_w = view_w;
+            g_browser.layout_h = view_h;
+            br_clamp_scroll();
+        }
+    }
 
     uint32_t bg_color     = graphics_rgb(24, 26, 32);
     uint32_t addrbar_bg   = graphics_rgb(40, 42, 50);
-    uint32_t addr_color   = graphics_rgb(255, 255, 255);
-    uint32_t text_color   = graphics_rgb(220, 225, 235);
-    uint32_t link_color   = graphics_rgb(100, 170, 255);
-    uint32_t cursor_color = graphics_rgb(0, 255, 150);
+    uint32_t addr_fg      = graphics_rgb(255, 255, 255);
     uint32_t btn_bg       = graphics_rgb(55, 58, 68);
     uint32_t btn_disabled = graphics_rgb(35, 36, 40);
+    uint32_t btn_fg       = graphics_rgb(238, 241, 248);
+    uint32_t btn_fg_dis   = graphics_rgb(110, 114, 124);
+    uint32_t cursor_color = graphics_rgb(0, 255, 150);
 
     graphics_set_clip(cx, cy, cw, ch);
     graphics_fill_rect(cx, cy, cw, ch, bg_color);
 
-    int margin = 8;
-    int nav_w = BR_NAV_BTN_W * 2 + 6;
-    int addr_bar_h = 24;
-
-    /* Geri / Ileri butonlari */
+    /* ---- Geri / Ileri dugmeleri ---- */
     bool can_back = g_browser.history_pos > 0;
-    bool can_fwd  = g_browser.history_pos < g_browser.history_count - 1;
-    graphics_fill_rect(cx + margin, cy + margin, BR_NAV_BTN_W, BR_NAV_BTN_H, can_back ? btn_bg : btn_disabled);
-    ui_draw_text("<", cx + margin + 7, cy + margin + 3, text_color, can_back ? btn_bg : btn_disabled, 13.0f);
-    graphics_fill_rect(cx + margin + BR_NAV_BTN_W + 4, cy + margin, BR_NAV_BTN_W, BR_NAV_BTN_H, can_fwd ? btn_bg : btn_disabled);
-    ui_draw_text(">", cx + margin + BR_NAV_BTN_W + 4 + 7, cy + margin + 3, text_color, can_fwd ? btn_bg : btn_disabled, 13.0f);
+    bool can_fwd  = g_browser.history_pos >= 0 &&
+                    g_browser.history_pos < g_browser.history_count - 1;
+    int b1x = cx + g.btn1_x, b1y = cy + g.btn1_y;
+    int b2x = cx + g.btn2_x, b2y = b1y;
+    uint32_t b1bg = can_back ? btn_bg : btn_disabled;
+    uint32_t b2bg = can_fwd ? btn_bg : btn_disabled;
+    graphics_fill_rect(b1x, b1y, g.btn_w, g.btn_h, b1bg);
+    graphics_fill_rect(b2x, b2y, g.btn_w, g.btn_h, b2bg);
+    br_draw_button_text("<", b1x, b1y, g.btn_w, g.btn_h,
+                        can_back ? btn_fg : btn_fg_dis, b1bg);
+    br_draw_button_text(">", b2x, b2y, g.btn_w, g.btn_h,
+                        can_fwd ? btn_fg : btn_fg_dis, b2bg);
 
-    /* Adres cubugu */
-    int addr_x = cx + margin + nav_w;
-    int addr_w = cw - margin * 2 - nav_w;
-    graphics_fill_rect(addr_x, cy + margin, addr_w, addr_bar_h, addrbar_bg);
-
-    int addr_text_x = addr_x + 6;
-    if (g_browser.favicon.loaded) {
-        int fx = addr_x + 3;
-        int fy = cy + margin + 3;
-        if (g_browser.favicon.is_png && g_browser.favicon.rgba != NULL) {
-            blit_rgba(g_browser.favicon.rgba, g_browser.favicon.width, g_browser.favicon.height, fx, fy);
-        } else if (!g_browser.favicon.is_png && g_browser.favicon.raw_bmp_len > 0) {
-            bmp_draw(g_browser.favicon.raw_bmp_copy, g_browser.favicon.raw_bmp_len, fx, fy, true);
+    /* ---- Adres cubugu ---- */
+    int ax = cx + g.addr_x, ay = cy + g.addr_y;
+    if (g.addr_w > 0) {
+        graphics_fill_rect(ax, ay, g.addr_w, g.addr_h, addrbar_bg);
+        int text_off = 6;
+        if (g_browser.favicon_loaded && g_browser.favicon_pixels &&
+            g_browser.favicon_w > 0 && g_browser.favicon_h > 0) {
+            int ix = ax + 4, iy = ay + 4;
+            kb_blit_rgba_scaled(g_browser.favicon_pixels,
+                                g_browser.favicon_w, g_browser.favicon_h,
+                                ix, iy, 16, 16, ix, iy, 16, 16);
+            graphics_mark_dirty_rect(ix, iy, 16, 16);
+            text_off = 24;
         }
-        addr_text_x = addr_x + 24;
+        int tx = ax + text_off;
+        if (g.addr_w > text_off + 2 && g.addr_h > 2) {
+            graphics_set_clip(ax + 1, ay + 1, g.addr_w - 2, g.addr_h - 2);
+            ui_draw_text(g_browser.addr_buf, tx, ay + 4, addr_fg, addrbar_bg, 14.0f);
+            int cursor_x = tx + ui_text_width(g_browser.addr_buf, 14.0f) + 1;
+            graphics_fill_rect(cursor_x, ay + 5, 2, 14, cursor_color);
+        }
     }
 
-    ui_draw_text(g_browser.addr_buf, addr_text_x, cy + margin + 5, addr_color, addrbar_bg, 14.0f);
-    int cursor_x = addr_text_x + (g_browser.addr_len * 8);
-    graphics_fill_rect(cursor_x, cy + margin + 5, 2, 14, cursor_color);
+    /* ---- Durum satiri ---- */
+    graphics_set_clip(cx, cy, cw, ch);
+    if (g.status_w > 0) {
+        graphics_set_clip(cx + g.status_x, cy + g.status_y, g.status_w, BR_STATUS_H - 2);
+        ui_draw_text(g_browser.status, cx + g.status_x, cy + g.status_y,
+                     g_browser.status_color, bg_color, 12.0f);
+        graphics_set_clip(cx, cy, cw, ch);
+    }
 
-    int status_y = cy + margin + addr_bar_h + 6;
-    ui_draw_text(g_browser.status, cx + margin, status_y, g_browser.status_color, bg_color, 12.0f);
+    /* ---- Sayfa icerigi ---- */
+    if (g.content_w > 0 && g.content_h > 0) {
+        int clip_x = cx + g.content_x;
+        int clip_y = cy + g.content_top;
+        graphics_set_clip(clip_x, clip_y, g.content_w, g.content_h);
 
-    int content_y = status_y + 20;
-    int line_height = 14;
+        uint32_t page_bg = g_browser.layout_valid ? kb_layout_result()->page_bg : bg_color;
+        graphics_fill_rect(clip_x, clip_y, g.content_w, g.content_h, page_bg);
 
-    int y = content_y;
-    for (int i = g_browser.scroll_offset; i < g_browser.line_count; i++) {
-        if (y >= cy + ch) break;
-
-        if (g_browser.line_image_id[i] >= 0) {
-            br_image_t *img = &g_browser.images[g_browser.line_image_id[i]];
-            if (img->loaded) {
-                if (img->is_png && img->rgba != NULL) {
-                    blit_rgba(img->rgba, img->width, img->height, cx + margin, y);
-                    y += img->height + 4;
-                } else if (!img->is_png && img->raw_bmp_len > 0) {
-                    bmp_draw(img->raw_bmp_copy, img->raw_bmp_len, cx + margin, y, false);
-                    y += 80; /* BMP boyutunu onceden bilmiyoruz, sabit bosluk ayir */
-                } else {
-                    y += line_height;
-                }
-            } else {
-                ui_draw_text("[resim yukleniyor]", cx + margin, y, graphics_rgb(140, 140, 150), bg_color, 12.0f);
-                y += line_height;
-            }
-            continue;
+        if (g_browser.layout_valid) {
+            br_render_ops(clip_x, clip_y, g.content_w, g.content_h, page_bg);
+        } else if (!g_browser.doc_valid) {
+            const char *hint = "Henuz sayfa yuklenmedi";
+            int tw = ui_text_width(hint, 16.0f);
+            if (tw < 0) tw = 0;
+            int hx = clip_x + (g.content_w - tw) / 2;
+            if (hx < clip_x) hx = clip_x;
+            int hy = clip_y + g.content_h / 3;
+            ui_draw_text(hint, hx, hy, graphics_rgb(120, 126, 138), page_bg, 16.0f);
         }
 
-        bool line_has_link = g_browser.line_link_id[i][0] != 0;
-        ui_draw_text(g_browser.lines[i], cx + margin, y,
-                     line_has_link ? link_color : text_color, bg_color, 14.0f);
-        y += line_height;
+        graphics_set_clip(cx, cy, cw, ch);
+        br_draw_scrollbar(cx, cy, &g);
     }
 
     graphics_reset_clip();
 }
 
-/* ===================== GUI: Klavye / Fare / Kapatma ===================== */
+/* =====================================================================
+ * OLAYLAR
+ * ===================================================================== */
 
 static void kbrowser_on_key(int win_id, char ch, uint8_t scancode) {
-    (void)win_id;
+    if (!g_browser_active || win_id != g_browser.win_id) return;
 
-    if (scancode == 0x48) { if (g_browser.scroll_offset > 0) g_browser.scroll_offset--; return; }
-    if (scancode == 0x50) { if (g_browser.scroll_offset < g_browser.line_count - 1) g_browser.scroll_offset++; return; }
+    int cw = 0, chh = 0;
+    br_client_size(&cw, &chh);
+    br_geom_t g;
+    br_compute_geom(cw, chh, &g);
+    g_browser.content_h = g.content_h;
 
-    if (ch == '\n' || ch == '\r') {
-        kbrowser_navigate(g_browser.addr_buf);
-    } else if (ch == '\b') {
-        if (g_browser.addr_len > 0) g_browser.addr_buf[--g_browser.addr_len] = '\0';
-    } else if (ch >= 32 && ch <= 126 && g_browser.addr_len < BR_ADDR_MAX - 1) {
-        g_browser.addr_buf[g_browser.addr_len++] = ch;
-        g_browser.addr_buf[g_browser.addr_len] = '\0';
+    switch (scancode) {
+        case 0x48: br_scroll_by(-BR_WHEEL_STEP); return;          /* Up */
+        case 0x50: br_scroll_by(BR_WHEEL_STEP); return;           /* Down */
+        case 0x49: br_scroll_by(-br_page_step()); return;         /* PageUp */
+        case 0x51: br_scroll_by(br_page_step()); return;          /* PageDown */
+        case 0x47: br_scroll_to(0); return;                       /* Home */
+        case 0x4F: br_scroll_to(0x7fffffff); return;              /* End */
+        case 0x3F: br_reload(); return;                           /* F5 */
+        default: break;
+    }
+
+    if (ch == '\r' || ch == '\n') {
+        if (g_browser.addr_len > 0) br_navigate(g_browser.addr_buf);
+        return;
+    }
+    if (ch == '\b' || ch == 0x7F) {
+        if (g_browser.addr_len > 0) {
+            g_browser.addr_buf[--g_browser.addr_len] = '\0';
+        }
+        return;
+    }
+    if ((unsigned char)ch >= 32 && (unsigned char)ch < 127) {
+        if (g_browser.addr_len < KB_ADDR_MAX - 1) {
+            g_browser.addr_buf[g_browser.addr_len++] = ch;
+            g_browser.addr_buf[g_browser.addr_len] = '\0';
+        }
     }
 }
 
 static void kbrowser_on_mouse(int win_id, int x, int y, uint8_t buttons) {
-    (void)win_id; (void)buttons;
+    (void)buttons;
+    if (!g_browser_active || win_id != g_browser.win_id) return;
 
-    int margin = 8;
-    int nav_w = BR_NAV_BTN_W * 2 + 6;
-    (void)nav_w;
+    int cw = 0, chh = 0;
+    br_client_size(&cw, &chh);
+    br_geom_t g;
+    br_compute_geom(cw, chh, &g);
 
-    /* Geri / Ileri butonlarina tiklama (yaklasik yerel koordinat) */
-    if (y >= margin - 1 && y <= margin + BR_NAV_BTN_H) {
-        if (x >= margin && x <= margin + BR_NAV_BTN_W) { history_go(-1); return; }
-        if (x >= margin + BR_NAV_BTN_W + 4 && x <= margin + BR_NAV_BTN_W * 2 + 4) { history_go(1); return; }
+    /* Geri / Ileri dugmeleri */
+    if (y >= g.btn1_y && y < g.btn1_y + g.btn_h) {
+        if (x >= g.btn1_x && x < g.btn1_x + g.btn_w) {
+            br_history_go(-1);
+            return;
+        }
+        if (x >= g.btn2_x && x < g.btn2_x + g.btn_w) {
+            br_history_go(1);
+            return;
+        }
     }
 
-    int addr_bar_h = 24;
-    int status_y = margin + addr_bar_h + 6;
-    int content_y = status_y + 20;
-    int line_height = 14;
+    /* Sayfa icerigi: baglanti isabet testi */
+    if (x < g.content_x || x >= g.content_x + g.content_w) return;
+    if (y < g.content_top || y >= g.content_top + g.content_h) return;
+    if (!g_browser.layout_valid) return;
 
-    if (y < content_y) return;
+    g_browser.content_h = g.content_h;
+    int doc_x = x - g.content_x;
+    int doc_y = (y - g.content_top) + g_browser.scroll_y;
+    const char *url = kb_layout_hit_link(doc_x, doc_y);
+    if (url && url[0]) br_follow_link(url);
+}
 
-    int row = (y - content_y) / line_height;
-    int line_idx = g_browser.scroll_offset + row;
-    if (line_idx < 0 || line_idx >= g_browser.line_count) return;
-    if (g_browser.line_image_id[line_idx] >= 0) return;
-
-    int col = (x - margin) / 8;
-    if (col < 0 || col >= BR_COLS) return;
-
-    uint8_t link_id = g_browser.line_link_id[line_idx][col];
-    if (link_id == 0 || link_id > g_browser.link_count) return;
-
-    char full_addr[BR_MAX_URL];
-    resolve_url(g_browser.links[link_id - 1].href, full_addr, sizeof(full_addr));
-    kbrowser_navigate(full_addr);
+static void kbrowser_on_wheel(int win_id, int x, int y, int delta) {
+    (void)x;
+    (void)y;
+    if (!g_browser_active || win_id != g_browser.win_id) return;
+    int cw = 0, chh = 0;
+    br_client_size(&cw, &chh);
+    br_geom_t g;
+    br_compute_geom(cw, chh, &g);
+    g_browser.content_h = g.content_h;
+    br_scroll_by(-delta * BR_WHEEL_STEP);
 }
 
 static void kbrowser_on_close(int win_id) {
-    (void)win_id;
-    for (int i = 0; i < g_browser.image_count; i++) {
-        if (g_browser.images[i].rgba != NULL) {
-            kfree(g_browser.images[i].rgba);
-            g_browser.images[i].rgba = NULL;
-        }
-    }
-    if (g_browser.favicon.rgba != NULL) {
-        kfree(g_browser.favicon.rgba);
-        g_browser.favicon.rgba = NULL;
-    }
+    if (win_id != g_browser.win_id) return;
+    kb_images_reset();
+    g_browser.favicon_loaded = false;
+    g_browser.favicon_pixels = NULL;
+    g_browser.doc_valid = false;
+    g_browser.layout_valid = false;
+    g_browser.win_id = -1;
     g_browser_active = false;
 }
 
 void kbrowser_open(void) {
     if (g_browser_active) return;
 
-    int win = opa_window_create("Tarayici", 780, 540, (void*)kbrowser_draw_cb);
+    int win = opa_window_create("Tarayici", 780, 540, kbrowser_draw_cb);
     if (win < 0) return;
 
     k_memset(&g_browser, 0, sizeof(g_browser));
     g_browser.win_id = win;
-    g_browser.current_port = 80;
+    g_browser.history_pos = -1;
+    g_browser.history_count = 0;
 
-    g_browser.status_color = graphics_rgb(150, 150, 160);
-    k_strlcpy(g_browser.status,
-              "Adres girip Enter'a basin (ornek: example.com veya 10.0.2.2:8080/)",
-              sizeof(g_browser.status));
+    br_set_status("Adres girip Enter'a basin (ornek: example.com)", graphics_rgb(150, 150, 160));
 
     gui_set_key_callback(win, kbrowser_on_key);
     gui_set_mouse_callback(win, kbrowser_on_mouse);
+    gui_set_wheel_callback(win, kbrowser_on_wheel);
     gui_set_close_callback(win, kbrowser_on_close);
 
     g_browser_active = true;

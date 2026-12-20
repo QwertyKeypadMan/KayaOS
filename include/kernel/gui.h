@@ -126,6 +126,18 @@ void gui_update(int mouse_x, int mouse_y, bool mouse_clicked);
 void gui_set_right_click(bool right_down);
 
 /**
+ * @brief Fare tekerlegi hareketini biriktirir; gui_update() bir sonraki
+ *        karede imlecin altindaki pencereye iletir. +1 yukari, -1 asagi.
+ */
+void gui_add_wheel(int delta);
+
+/**
+ * @brief Pencereye tekerlek callback'i baglar (Ring3 kwin koprusu).
+ */
+typedef void (*gui_wheel_cb_t)(int win_id, int x, int y, int delta);
+void gui_set_wheel_callback(int win_id, gui_wheel_cb_t cb);
+
+/**
  * @brief Tüm masaüstünü, görev çubuğunu, pencereleri ve LVGL içeriklerini ekrana çizer.
  */
 void gui_draw(void);
@@ -188,6 +200,9 @@ void gui_dispatch_key(char ch, uint8_t scancode);
  */
 void close_window(int idx);
 void gui_window_set_title(int win_id, const char *title);
+/* Acik bir pencerenin guncel icerik alani genislik/yuksekligini dondurur.
+ * Pencere tasindiginda/buyutuldugunde (maximize/snap/resize) deger gunceldir. */
+int gui_window_content_size(int win_id, int *out_w, int *out_h);
 
 /**
  * @brief Ekranın altında kısa süreli bir bildirim (toast) gösterir.
@@ -210,7 +225,6 @@ bool gui_menubar_handle_mouse(gui_menubar_t *mb, int mouse_x, int mouse_y, uint8
 void gui_show_save_dialog(const char *default_filename, int parent_win_id, save_dialog_cb_t cb);
 bool gui_save_dialog_is_open(void);
 int  gui_save_dialog_get_win_id(void);
-void gui_request_redraw(void);
 // Dosyanın en üstüne eklenecek prototipler:
 void draw_statusbar(void);
 void draw_xbar(void);
